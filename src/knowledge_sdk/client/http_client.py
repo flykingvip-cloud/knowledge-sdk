@@ -13,6 +13,22 @@ from .local import LocalKnowledgeClient
 
 # Operation table is shared with the server so transport contracts cannot silently diverge.
 OPERATIONS={
+    "plan_sync":("POST","/v1/connectors/plan"),
+    "get_kb":("POST","/v1/kbs/get"),"update_kb":("POST","/v1/kbs/update"),
+    "list_kb_members":("POST","/v1/kbs/members/list"),"revoke_kb_member":("POST","/v1/kbs/members/revoke"),
+    "list_document_versions":("POST","/v1/documents/versions/list"),
+    "diff_document_versions":("POST","/v1/documents/versions/diff"),
+    "rollback_document":("POST","/v1/documents/versions/rollback"),
+    'register_agent_profile':("POST",'/v1/runtime/profiles'),
+    'update_agent_profile':("POST",'/v1/runtime/profiles/update'),
+    'get_agent_profile':("POST",'/v1/runtime/profiles/get'),
+    'list_agent_profiles':("POST",'/v1/runtime/profiles/list'),
+    'create_task_context':("POST",'/v1/runtime/tasks'),
+    'complete_task_context':("POST",'/v1/runtime/tasks/complete'),
+    'create_context_snapshot':("POST",'/v1/runtime/snapshots'),
+    'read_task_snapshot':("POST",'/v1/runtime/snapshots/read'),
+    'list_task_revocations':("POST",'/v1/runtime/revocations'),
+
     "submit_for_review":("POST","/v1/governance/submit"),
     "approve_release":("POST","/v1/governance/approve"),
     "reject_release":("POST","/v1/governance/reject"),
@@ -72,6 +88,9 @@ class HttpKnowledgeClient:
             if params.get("generator") is not None:
                 raise exceptions.ValidationError("HTTP generators are configured server-side, never serialized")
             params.pop("generator", None)
+        if name in ('search','create_context_snapshot'):
+            for key in ('reranker','calibrator'):
+                if params.pop(key,None) is not None:raise exceptions.ValidationError('HTTP strategies must use registered names')
         params=encode(params)
         if name=="ingest" and isinstance(params.get("content"),bytes):
             params["content_b64"]=base64.b64encode(params.pop("content")).decode()
@@ -86,13 +105,21 @@ class HttpKnowledgeClient:
         try:
             with urlopen(req,timeout=self.timeout) as response: return decode(json.load(response))
         except HTTPError as exc:
-            try: error=json.load(exc)
-            except (ValueError,UnicodeDecodeError): error={}
+            try:
+                try: error=json.load(exc)
+                except (ValueError,UnicodeDecodeError): error={}
+            finally:
+                exc.close()
+            if not isinstance(error,dict): error={}
             cls=getattr(exceptions,error.get("error",""),exceptions.KnowledgeSDKError)
             if not isinstance(cls,type) or not issubclass(cls,exceptions.KnowledgeSDKError): cls=exceptions.KnowledgeSDKError
             raise cls(error.get("message","HTTP request failed: "+str(exc.code))) from None
     def health(self):
-        with urlopen(self.base_url+"/v1/health",timeout=self.timeout) as response: return json.load(response)
+        try:
+            with urlopen(self.base_url+"/v1/health",timeout=self.timeout) as response: return json.load(response)
+        except HTTPError as exc:
+            exc.close()
+            raise
 
 def _method(name):
     signature=inspect.signature(getattr(LocalKnowledgeClient,name))

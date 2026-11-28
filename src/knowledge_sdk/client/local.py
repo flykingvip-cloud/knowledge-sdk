@@ -2,6 +2,7 @@ from __future__ import annotations
 import knowledge_sdk
 from datetime import datetime, timezone
 from functools import wraps
+from contextlib import contextmanager
 import threading
 import inspect
 import uuid
@@ -20,6 +21,8 @@ from ..contracts.models import (KnowledgeBase, Document, DocumentVersion, Docume
 from ..contracts.uri import build_uri, parse_uri_v2
 from ..contracts.anchors import ReanchorStatus, integer, identifier
 from ..contracts.reanchor import merge_anchors_for_version
+from .compat import CompatMixin
+from ..runtime.service import RuntimeMixin
 from ..governance.workflow import GovernanceMixin
 from ..governance.issues import IssueMixin
 from ..packs.service import PackMixin
@@ -51,17 +54,25 @@ def serialized(method):
             actor=values.get('actor')
             frame={'action':method.__name__,'values':values,'recorded':False}
             self._audit_frames.append(frame)
+            import time
+            started=time.monotonic(); telemetry_status=500; telemetry_error='OPERATION_FAILED'
             try:
                 try:
                     if actor is not None:self._check_principal(actor)
                     result=method(self,*args,**kwargs)
                 except PermissionDeniedError:
+                    telemetry_status=403; telemetry_error='PERMISSION_DENIED'
                     if actor is not None:self._audit_operation(actor,method.__name__,values,None,denied=True)
                     raise
                 if audited and actor is not None and not frame['recorded']:
                     self._audit_operation(actor,method.__name__,values,result)
+                telemetry_status=200; telemetry_error=None
                 return result
-            finally:self._audit_frames.pop()
+            finally:
+                self._audit_frames.pop()
+                if method.__name__ in ('ingest','search','retrieve'):
+                    from ..audit.telemetry import emit_operation
+                    emit_operation(method.__name__,getattr(actor,'org_id',None),telemetry_status,(time.monotonic()-started)*1000,telemetry_error)
 
     return wrapped
 
@@ -72,7 +83,7 @@ class _AuditedEngine:
     def __getattr__(self,name):return getattr(self.delegate,name)
     def evaluate(self, actor, agent, kb, document=None, acl=None, member_role=None,
                  action=PolicyAction.READ_CONTENT, purpose=Purpose.READ, context=None):
-        try:self.client._check_principal(actor)
+        try:self.client._check_retrieval_principal(actor,agent,purpose,context)
         except PermissionDeniedError:
             self.client._audit_operation(actor,'evaluate_policy',{},None,denied=True)
             raise
@@ -81,10 +92,14 @@ class _AuditedEngine:
                     {'agent':agent,'purpose':purpose,'doc_id':document.doc_id if document else '', 'policy_context':context},decision)
         return decision
 
+    def _before_ranking(self,actor):
+        # External rank/calibration boundaries always receive a fresh identity gate.
+        self.client._check_principal(actor)
 
-class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
+
+class LocalKnowledgeClient(CompatMixin,RuntimeMixin, GovernanceMixin, IssueMixin, PackMixin):
     """Trusted in-process API. Caller supplies an authenticated Actor, not user input."""
-    def __init__(self,store=None,blob_store=None,parsers=None,chunker=None,vector_index=None,embedder=None,excerpt_policy=None,*,policy_engine:Optional[KnowledgePolicyEngine]=None,redaction_registry:Optional[RedactionRegistry]=None,policy_rules:Sequence[PolicyRule]=(),identity_resolver=None,allow_insecure_local_webhook=False,require_principal=False):
+    def __init__(self,store=None,blob_store=None,parsers=None,chunker=None,vector_index=None,embedder=None,excerpt_policy=None,*,policy_engine:Optional[KnowledgePolicyEngine]=None,redaction_registry:Optional[RedactionRegistry]=None,policy_rules:Sequence[PolicyRule]=(),identity_resolver=None,allow_insecure_local_webhook=False,require_principal=False,reranker_registry=None,calibrator_registry=None,connector_registry=None):
         self.policy_engine = policy_engine if policy_engine is not None else DefaultPolicyEngine(policy_rules)
         self.redaction_registry = redaction_registry if redaction_registry is not None else RedactionRegistry()
         self.store=store if store is not None else SQLiteStore()
@@ -92,6 +107,9 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
         if (vector_index is None)!=(embedder is None): raise ValidationError("Provide both vector_index and embedder")
         self.vector_index=vector_index; self.embedder=embedder; self.excerpt_policy=excerpt_policy or ExcerptPolicy()
         self._lock=threading.RLock()
+        from ..retrieval.strategies import registries
+        self.reranker_registry,self.calibrator_registry=registries(reranker_registry,calibrator_registry)
+        self.connector_registry=dict(connector_registry or {})
         self._audit_frames=[]
         self.require_principal=require_principal
         self.identity_resolver=identity_resolver
@@ -104,6 +122,28 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
     def _check_principal(self,actor):
         from ..permissions.identity import check_principal
         check_principal(self.store,actor,required=self.require_principal)
+
+    @contextmanager
+    def _retrieval_principal_snapshot(self,actor,agent,purpose,context):
+        """Successful identity validation only, scoped to one locked transaction.
+
+        Policy, redaction, resources, profiles/tasks and rank results are NOT cached.
+        Every request enters/finalizes with real reads; reentrant principal writes
+        invalidate the memo, and nested requests have independent lifetimes.
+        """
+        self._check_principal(actor)
+        previous=getattr(self,'_retrieval_identity',None)
+        self._retrieval_identity=(actor,agent,purpose,context,self.require_principal,
+                                  getattr(self.store,'_principal_mutation_epoch',0))
+        try:
+            yield
+            self._check_principal(actor)
+        finally:self._retrieval_identity=previous
+
+    def _check_retrieval_principal(self,actor,agent,purpose,context):
+        key=(actor,agent,purpose,context,self.require_principal,
+             getattr(self.store,'_principal_mutation_epoch',0))
+        if getattr(self,'_retrieval_identity',None)!=key:self._check_principal(actor)
 
     def _audit_operation(self, actor, action, values, result, denied=False):
         from ..audit.ledger import append
@@ -124,7 +164,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
                purpose=audit_purpose,doc_id=doc_id,
                effect=effect,reason=reason,redaction_profile=profile,
                request_id=context.request_id if context else '',task_id=context.task_id if context else '',
-               policy_generation=getattr(result,"policy_generation",(context.policy_generation if context and context.policy_generation else actor.policy_generation)))
+               policy_generation=str(getattr(result,"policy_generation",(context.policy_generation if context and context.policy_generation else actor.policy_generation))))
 
     @staticmethod
     def _audit_admin(actor):
@@ -167,6 +207,9 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
 
     def _visible_impact(self,actor,alert,*,agent=None,purpose=Purpose.READ,policy_context=None):
         if alert.org_id!=actor.org_id:return False
+        if alert.target_type=='task_context':
+            try:return self._runtime_owned(actor,alert.target_id).org_id==actor.org_id
+            except PermissionDeniedError:return False
         document=self.store.get_document(alert.doc_id)
         if document.org_id!=actor.org_id:return False
         owner=self.store.impact_owner(actor.org_id,alert.alert_id)==actor.user_id
@@ -254,6 +297,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
                           anchor_id or doc_id,event_type,payload=payload,
                           available_at=stamp,created_at=stamp)
         self.store.enqueue_outbox(event)
+        self._runtime_event(event)
         self._audit_current_write(actor,doc_id)
 
     @serialized
@@ -337,7 +381,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
         self._kb(actor,d.kb_id,admin=True,agent=agent,purpose=purpose,policy_context=policy_context)
         if not isinstance(rights,ResourceRights): raise ValidationError("Expected ResourceRights")
         d=replace(d,rights=rights)
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             self.store.put_document(d)
             self._emit_event(actor,'doc.revoked' if rights.revoked else 'rights.updated',doc_id,d.current_version)
         # A management operation is not a grant to read a personal/denied body
@@ -363,7 +407,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
             if not can_manage_kb(actor,kb): raise PermissionDeniedError("Space creation denied")
         decision=self.policy_engine.evaluate(actor,agent,kb,action=PolicyAction.MANAGE_SPACE,purpose=purpose,context=policy_context)
         if not decision.allowed: raise PermissionDeniedError(decision.reason_code)
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             try:self.store.get_kb(kb_id)
             except NotFoundError:pass
             else:raise ConflictError("KB identity already exists")
@@ -402,7 +446,8 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
         if acl is not None:
             self._kb(actor,kb_id,admin=True,**ctx)
             if not isinstance(acl,DocumentACL): raise ValidationError("Expected DocumentACL")
-        raw=content.encode("utf-8") if isinstance(content,str) else content
+        try: raw=content.encode("utf-8") if isinstance(content,str) else content
+        except UnicodeEncodeError as exc: raise ValidationError("INVALID_UTF8_TEXT") from exc
         if len(raw)>32*1024*1024: raise ValidationError("Document exceeds 32 MiB limit")
         layout=self.parsers.parse_layout(raw,filename);text=layout.full_text
         if not text.strip(): raise ValidationError("Empty document")
@@ -421,7 +466,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
             if controlled:return self._ingested_response(actor,previous,**ctx)
             updated=replace(d,**changes)
             # Dataclass validation precedes updates; return is separately read-gated.
-            with self.store.transaction():
+            with self.store.runtime_transaction():
                 if changes:
                     self.store.put_document(updated)
                     self._emit_event(actor,'doc.revoked' if updated.rights and updated.rights.revoked else 'rights.updated',doc_id,previous.version)
@@ -455,7 +500,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
         v=DocumentVersion(doc_id,version,text,raw_hash,semantic_hash,datetime.now(timezone.utc).isoformat(),filename,blob_key,lifecycle_state="draft" if controlled else d.lifecycle_state,author_id=actor.user_id)
         anchors=merge_anchors_for_version(actor.org_id,doc_id,version,layout,
                     self.store.get_anchors(actor.org_id,doc_id,previous.version) if previous else ())
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             # Separate processes can race; the unique version key prevents lost history.
             if previous:
                 self.store.lock_document(doc_id)
@@ -482,12 +527,19 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
         if not controlled:self._sync_vector(doc_id)
         return self._ingested_response(actor,v,**ctx)
     @serialized
-    def list_documents(self,actor,kb_id=None,include_archived=False,*,agent=None,purpose=Purpose.READ,policy_context=None):
-        ctx=dict(agent=agent,purpose=purpose,policy_context=replace(policy_context or PolicyContext(),include_archived=True) if include_archived else policy_context)
-        if kb_id: self._kb(actor,kb_id,**ctx)
+    def list_documents(self,actor,kb_id=None,include_archived=False,*,archived_only=False,agent=None,purpose=Purpose.READ,policy_context=None):
+        if type(archived_only) is not bool:raise ValidationError('Invalid archived_only')
+        ctx=dict(agent=agent,purpose=purpose,policy_context=replace(policy_context or PolicyContext(),include_archived=True) if include_archived or archived_only else policy_context)
+        if kb_id:
+            if archived_only:self._compat_kb(actor,kb_id,**ctx)
+            else:self._kb(actor,kb_id,**ctx)
         result=[]
         for d in self.store.list_documents(actor.org_id):
             if kb_id and d.kb_id!=kb_id: continue
+            if archived_only:
+                if not d.archived:continue
+                decision=self.evaluate_policy(actor,d.doc_id,action=PolicyAction.MANAGE_SPACE,**ctx)
+                if not decision.allowed:continue
             try: result.append(self._delivered_source(actor,d.doc_id,**ctx)[0])
             except PermissionDeniedError: pass
         return result
@@ -527,7 +579,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
     def archive(self,actor,doc_id,*,agent=None,purpose=Purpose.READ,policy_context=None):
         ctx=dict(agent=agent,purpose=purpose,policy_context=policy_context)
         d=self._read(actor,doc_id,True,**ctx); self._kb(actor,d.kb_id,write=True,**ctx)
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             d.archived=True; self.store.put_document(d); self.store.refresh_fts(doc_id)
             self._emit_event(actor,'doc.archived',doc_id,d.current_version)
             if self.vector_index is not None: self.store.mark_pending(doc_id)
@@ -536,7 +588,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
     def restore(self,actor,doc_id,*,agent=None,purpose=Purpose.READ,policy_context=None):
         ctx=dict(agent=agent,purpose=purpose,policy_context=policy_context)
         d=self._read(actor,doc_id,True,**ctx); self._kb(actor,d.kb_id,write=True,**ctx)
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             d.archived=False; self.store.put_document(d); self.store.refresh_fts(doc_id)
             self._emit_event(actor,'doc.restored',doc_id,d.current_version)
             if self.vector_index is not None: self.store.mark_pending(doc_id)
@@ -545,15 +597,18 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
     def set_document_acl(self,actor,doc_id,acl,*,agent=None,purpose=Purpose.READ,policy_context=None):
         d=self.store.get_document(doc_id); self._kb(actor,d.kb_id,admin=True,agent=agent,purpose=purpose,policy_context=policy_context)
         if not isinstance(acl,DocumentACL): raise ValidationError("Expected DocumentACL")
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             self.store.set_acl(doc_id,acl)
             self._emit_event(actor,'acl.updated',doc_id,d.current_version)
     @serialized
-    def search(self,actor,query,mode="keyword",limit=20,filters=None,scope=None,*,agent=None,purpose=Purpose.READ,policy_context=None):
-        ctx=dict(agent=agent,purpose=purpose,policy_context=policy_context)
-        if scope is not None: scope = self.validate_scope(actor, scope,**ctx)
-        return run_search(self.store,actor,query,mode,limit,filters,self.vector_index,self.embedder,self.excerpt_policy,scope=scope,
-                          policy_engine=self.policy_engine,redaction_registry=self.redaction_registry,**ctx)
+    def search(self,actor,query,mode="keyword",limit=20,filters=None,scope=None,*,agent=None,purpose=Purpose.READ,policy_context=None,rerank=False,reranker_id=None,calibrator_id=None,min_calibrated_score=None,rerank_top_k=None,reranker=None,calibrator=None):
+        from ..retrieval.strategies import resolve
+        reranker,calibrator=resolve(rerank,reranker_id,calibrator_id,min_calibrated_score,rerank_top_k,reranker,calibrator,self.reranker_registry,self.calibrator_registry)
+        with self.store.runtime_transaction(),self._retrieval_principal_snapshot(actor,agent,purpose,policy_context):
+            ctx=dict(agent=agent,purpose=purpose,policy_context=policy_context)
+            if scope is not None: scope = self.validate_scope(actor, scope,**ctx)
+            return run_search(self.store,actor,query,mode,limit,filters,self.vector_index,self.embedder,self.excerpt_policy,scope=scope,
+                              policy_engine=self.policy_engine,redaction_registry=self.redaction_registry,reranker=reranker,calibrator=calibrator,min_calibrated_score=min_calibrated_score,rerank_top_k=rerank_top_k,**ctx)
     @serialized
     def retrieve(self,actor,doc_id,version=None,chunk_ids=None,offset=0,limit=8000,*,agent=None,purpose=Purpose.READ,policy_context=None):
         d,v,chunks,decision,summary=self._delivered_source(actor,doc_id,version,agent=agent,purpose=purpose,policy_context=policy_context)
@@ -602,7 +657,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
                 self.redaction_registry.apply('',obligations.redaction_profile,purpose)
             snapshots.append((parsed.doc_id,obligations))
             return parsed
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             try:
                 parsed=authorize(source_uri)
                 if conflicting_uri:authorize(conflicting_uri)
@@ -670,7 +725,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
         ctx=dict(agent=agent,purpose=purpose,policy_context=policy_context)
         # Source check, permissions and state update share the same SQLite writer
         # lock across workers. Read authority is independent of write authority.
-        with self.store.transaction():
+        with self.store.runtime_transaction():
             d,v,decision=self._anchor_authority(actor,doc_id,version,**ctx)
             write=self.evaluate_policy(actor,doc_id,action=PolicyAction.WRITE_DOCUMENT,**ctx)
             if not write.allowed:raise PermissionDeniedError(write.reason_code)
@@ -724,7 +779,7 @@ class LocalKnowledgeClient(GovernanceMixin, IssueMixin, PackMixin):
         self._kb(actor,kb_id,admin=True,agent=agent,purpose=purpose,policy_context=policy_context)
         for d in self.store.list_documents(actor.org_id):
             if d.kb_id==kb_id:
-                with self.store.transaction(): self.store.refresh_fts(d.doc_id)
+                with self.store.runtime_transaction(): self.store.refresh_fts(d.doc_id)
                 self._sync_vector(d.doc_id)
     @serialized
     def health(self):

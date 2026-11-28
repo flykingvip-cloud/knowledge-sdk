@@ -76,6 +76,9 @@ def seed(store):
         a=Actor('owner',org,org_roles=('admin',));u=Actor('reader',org)
         c.create_kb(a,'dr-fixture',visibility='enterprise',kb_id=org+'-kb')
         doc=org+'-doc';c.ingest(a,org+'-kb','# H\n\nalpha evidence',filename='fixture.md',doc_id=doc)
+        c.register_agent_profile(a,'dr-agent')
+        task=c.create_task_context(u,'dr-agent')
+        c.create_context_snapshot(u,task.task_id,[{'doc_id':doc,'version':1}])
         ref=c.reference(u,doc,excerpt='alpha')
         binding=ConsumerBinding('task',org+'-task',KnowledgeScope('documents',doc_ids=(doc,)))
         c.bind_consumer(u,binding);c.attach(u,ref,binding)
@@ -94,6 +97,11 @@ def check_restored(store):
         assert not store.get_principal(org,'directory-user').active
         assert store.get_connector_sync_state(org,'dr-connector').cursor=='cursor-v4'
         assert store.get_scim_group(org,'dr-group')['members']==['directory-user']
+        assert store.get_agent_profile(org,'dr-agent').profile_generation==1
+        tasks=store.list_task_contexts(org)
+        assert len(tasks)==1 and tasks[0].status=='revoked'
+        assert store.list_context_snapshots(org,tasks[0].task_id)[0].status=='revoked'
+        assert store.list_task_revocations(org,tasks[0].task_id)
         report=verify_audit_chain(store,org)
         if not report.valid:raise ValidationError('Restored audit chain failed')
         doc=org+'-doc';u=Actor('reader',org);a=Actor('owner',org,org_roles=('admin',))
@@ -111,7 +119,8 @@ def check_restored(store):
     return result
 
 
-def run(source_dsn,restore_dsn,*,dump_tool='pg_dump',restore_tool='pg_restore'):
+def run(source_dsn,restore_dsn,*,dump_tool='pg_dump',restore_tool='pg_restore',schema_version=5):
+    if schema_version not in (5,6):raise ValidationError("Unsupported drill schema")
     pg=driver()
     source=pg.conninfo.conninfo_to_dict(source_dsn);dest=pg.conninfo.conninfo_to_dict(restore_dsn)
     if source==dest or not all(d.get('dbname','').startswith('sdk_dr_') for d in (source,dest)):
@@ -122,16 +131,29 @@ def run(source_dsn,restore_dsn,*,dump_tool='pg_dump',restore_tool='pg_restore'):
     s=PostgresStore(source_dsn);target=None
     try:
         seed(s)
+        if schema_version==6:
+            from .migration_v6 import upgrade_v6
+            from .persistent_contracts import PersistentIdempotencyStore,PersistentIngestionJobStore
+            upgrade_v6(s,owned_nonproduction=True)
+            for org in ('alpha','beta'):
+                idem=PersistentIdempotencyStore(s,org,ttl_seconds=86400)
+                _,record=idem.begin(org,'POST','/v2/assets','dr-key',{})
+                idem.complete(record,{'created_version':2,'current_version':2})
+                PersistentIngestionJobStore(s,org).submit(org,'dr-job',{})
         before=fingerprint(s.db)
-        # Transactional migration-interruption rollback, not a destructive
-        # schema downgrade: committed v4 business history must never be dropped.
+        # Reconstruct the v4->v5 DDL path inside a transaction, inject a
+        # migration failure, and verify rollback restores every v5 business row.
+        from unittest.mock import patch
+        from . import migrations
         try:
             with s.transaction():
-                s._execute('CREATE TABLE migration_rollback_probe(id INTEGER)')
-                s._execute("DELETE FROM schema_migrations WHERE version=4")
-                raise RuntimeError('simulated migration interruption')
-        except RuntimeError:pass
-        assert s._execute("SELECT to_regclass('migration_rollback_probe')")[0][0] is None
+                for table in ('agent_profiles','task_contexts','context_snapshots','task_revocations'):
+                    s._execute('DROP TABLE '+table)
+                s._execute('DELETE FROM schema_migrations WHERE version=5')
+                with patch.object(migrations,'DDL',migrations.DDL+';SELECT 1/0;'):
+                    migrations.apply(s.db)
+        except ValidationError:pass
+        else:raise ValidationError('Interrupted migration did not fail')
         apply(s.db);apply(s.db)
         if fingerprint(s.db)!=before:raise ValidationError('Migration rollback fingerprint differs')
         # A consistent dump needs table-owner RLS bypass, not application access.
@@ -150,6 +172,15 @@ def run(source_dsn,restore_dsn,*,dump_tool='pg_dump',restore_tool='pg_restore'):
         after=fingerprint(target.db)
         if after!=before:raise ValidationError('Backup/restore fingerprint differs')
         restored=check_restored(target)
+        if schema_version==6:
+            from .migration_v6 import require_v6,version_id
+            from ..contracts.idempotency import IdempotencyDecision
+            require_v6(target)
+            for org in ('alpha','beta'):
+                decision,record=PersistentIdempotencyStore(target,org).begin(org,'POST','/v2/assets','dr-key',{})
+                if decision!=IdempotencyDecision.REPLAY_EXACT or record.result!={'created_version':2,'current_version':2}:raise ValidationError('Restored idempotency snapshot differs')
+                job=PersistentIngestionJobStore(target,org).submit(org,'dr-job',{})
+                if job.status.value!='queued' or not version_id(target,org,org+'-doc',1):raise ValidationError('Restored v6 job/version mapping differs')
         return {'passed':True,'migration_interruption_rollback':True,'idempotent_reapply':True,
                 'all_table_fingerprints_equal':True,'fingerprints':before,'restored_contracts':restored,
                 'boundary':'Disposable databases only; table-owner backup operation, no production topology/failover claim'}
@@ -164,9 +195,10 @@ def main():
     p.add_argument('--restore-dsn',default=os.environ.get('KNOWLEDGE_SDK_DR_RESTORE_DSN'))
     p.add_argument('--confirm-disposable',action='store_true',required=True)
     p.add_argument('--json-output')
+    p.add_argument('--schema-version',type=int,choices=(5,6),default=5)
     a=p.parse_args()
     if not a.source_dsn or not a.restore_dsn:p.error('Two disposable DSNs required')
-    result=run(a.source_dsn,a.restore_dsn)
+    result=run(a.source_dsn,a.restore_dsn,schema_version=a.schema_version)
     data=json.dumps(result,sort_keys=True,indent=2)
     if a.json_output:Path(a.json_output).write_text(data+'\n')
     print(data)

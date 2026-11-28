@@ -58,7 +58,9 @@ def tenant_method(fn):
     return run
 
 
-class PostgresStore:
+from .runtime import RuntimeStoreMixin
+
+class PostgresStore(RuntimeStoreMixin):
     """Serialized connection per instance; independent instances run concurrently.
 
     Use transaction() for atomic multi-method writes; nested calls use savepoints.
@@ -87,7 +89,7 @@ class PostgresStore:
 
     @contextmanager
     def _write_scope(self):
-        with self.transaction():yield
+        with self.runtime_transaction():yield
 
     @contextmanager
     def tenant_scope(self,org_id):
@@ -116,6 +118,10 @@ class PostgresStore:
         if rows[0][0]!=org:raise ConflictError('Resource identity conflict')
 
     def _execute(self,sql,args=()):
+        # Conservative invalidation, including rolled-back/reentrant direct SQL.
+        # No persisted state/DDL; only a successful in-flight identity memo uses it.
+        if 'identity_principals' in sql.lower() and not sql.lstrip().upper().startswith(('SELECT','EXPLAIN')):
+            self._principal_mutation_epoch=getattr(self,'_principal_mutation_epoch',0)+1
         with self.lock:
             try:
                 with self.db.cursor() as cur:
@@ -154,7 +160,8 @@ class PostgresStore:
             rows = self._execute('SELECT org_id FROM knowledge_bases WHERE kb_id=%s AND org_id=%s', (kb.kb_id,) + (self._tenant,))
             if rows and rows[0][0] != kb.org_id:
                 raise ConflictError('Knowledge base identity conflict')
-            self._execute('INSERT INTO knowledge_bases VALUES(%s,%s,%s) ON CONFLICT(kb_id) DO UPDATE SET data=excluded.data', (kb.kb_id, kb.org_id, self._dump(kb)))
+            from .v2_metadata import preserve_dump
+            self._execute('INSERT INTO knowledge_bases VALUES(%s,%s,%s) ON CONFLICT(kb_id) DO UPDATE SET data=excluded.data', (kb.kb_id, kb.org_id, preserve_dump(self,kb)))
             for row in self._execute('SELECT doc_id FROM documents WHERE kb_id=%s AND org_id=%s', (kb.kb_id,) + (self._tenant,)):
                 self._sync_document(row[0])
 
@@ -200,7 +207,12 @@ class PostgresStore:
 
     @tenant_method
     def put_version(self, v, chunks):
-        self._execute('INSERT INTO document_versions VALUES(%s,%s,%s,%s)', (self._tenant, v.doc_id, v.version, self._dump(v)))
+        from .migration_v6 import schema_version
+        if schema_version(self) in (6,7):
+            import uuid
+            self._execute('INSERT INTO document_versions(org_id,doc_id,version,data,version_id) VALUES(%s,%s,%s,%s,%s)', (self._tenant,v.doc_id,v.version,self._dump(v),uuid.uuid4().hex))
+        else:
+            self._execute('INSERT INTO document_versions(org_id,doc_id,version,data) VALUES(%s,%s,%s,%s)', (self._tenant,v.doc_id,v.version,self._dump(v)))
         for c in chunks:
             if (c.doc_id,c.version)!=(v.doc_id,v.version):raise ConflictError('Chunk identity mismatch')
             self._execute('INSERT INTO chunks(org_id,doc_id,version,chunk_id,data) VALUES(%s,%s,%s,%s,%s)', (self._tenant, c.doc_id, c.version, c.chunk_id, self._dump(c)))
@@ -509,10 +521,10 @@ class PostgresStore:
             raise ValidationError('Expected ImpactAlert')
         data = json.dumps({'alert': encode(alert), 'actor_id': actor_id, 'usage_id': usage_id}, sort_keys=True)
         with self._write_scope():
-            if self.get_document(alert.doc_id).org_id != alert.org_id:
+            if alert.doc_id and self.get_document(alert.doc_id).org_id != alert.org_id:
                 raise ConflictError('Impact tenant mismatch')
             rows = self._execute('SELECT org_id,aggregate_id,payload_json FROM outbox_events WHERE event_id=%s AND org_id=%s', (alert.source_event_id,) + (self._tenant,))
-            if not rows or rows[0][0] != alert.org_id or json.loads(rows[0][2]).get('doc_id') != alert.doc_id:
+            if not rows or rows[0][0] != alert.org_id or (alert.target_type!='task_context' and json.loads(rows[0][2]).get('doc_id') != alert.doc_id):
                 raise ConflictError('Impact event mismatch')
             self._execute('INSERT INTO impact_alerts VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(org_id,source_event_id,target_type,target_id) DO NOTHING', (alert.alert_id, alert.org_id, alert.source_event_id, alert.doc_id, alert.source_version, alert.target_type, alert.target_id, alert.impact_reason.value, alert.status, alert.created_at, data))
 
@@ -699,10 +711,11 @@ class PostgresStore:
         from dataclasses import asdict
         from ..contracts.identity import IdentityPrincipal
         if not isinstance(principal,IdentityPrincipal):raise ValidationError('Invalid principal')
-        p=principal
-        values=(p.org_id,p.user_id,p.external_id,p.username,int(p.active),p.policy_generation,json.dumps(p.roles),json.dumps(p.department_ids),json.dumps(p.org_roles),p.clearance_level,json.dumps(p.clearance_tags),p.updated_at,json.dumps(asdict(p)))
-        self._execute("INSERT INTO identity_principals VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(org_id,user_id) DO UPDATE SET external_id=excluded.external_id,username=excluded.username,active=excluded.active,policy_generation=excluded.policy_generation,roles_json=excluded.roles_json,department_ids_json=excluded.department_ids_json,org_roles_json=excluded.org_roles_json,clearance_level=excluded.clearance_level,clearance_tags_json=excluded.clearance_tags_json,updated_at=excluded.updated_at,data=excluded.data",values)
-        return p
+        with self.runtime_transaction():
+            p=principal
+            values=(p.org_id,p.user_id,p.external_id,p.username,int(p.active),p.policy_generation,json.dumps(p.roles),json.dumps(p.department_ids),json.dumps(p.org_roles),p.clearance_level,json.dumps(p.clearance_tags),p.updated_at,json.dumps(asdict(p)))
+            self._execute("INSERT INTO identity_principals VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(org_id,user_id) DO UPDATE SET external_id=excluded.external_id,username=excluded.username,active=excluded.active,policy_generation=excluded.policy_generation,roles_json=excluded.roles_json,department_ids_json=excluded.department_ids_json,org_roles_json=excluded.org_roles_json,clearance_level=excluded.clearance_level,clearance_tags_json=excluded.clearance_tags_json,updated_at=excluded.updated_at,data=excluded.data",values)
+            return p
 
     @tenant_method
     def get_principal(self,org_id,user_id):
@@ -718,7 +731,7 @@ class PostgresStore:
     @tenant_method
     def bump_policy_generation(self,org_id,user_id,*,active=None):
         from dataclasses import replace
-        with self.transaction():
+        with self.runtime_transaction():
             self.lock_identity(org_id,user_id)
             p=self.get_principal(org_id,user_id)
             if p is None:raise NotFoundError('Principal not found')
@@ -767,3 +780,7 @@ class PostgresStore:
     @tenant_method
     def count_outbox_events(self,org_id):
         return self._execute('SELECT COUNT(*) FROM outbox_events WHERE org_id=%s',(org_id,))[0][0]
+
+# Every v5 payload surface is tenant-scoped, including inherited methods.
+for _name in ('search_sources','list_kb_members','remove_kb_member','upsert_agent_profile', 'get_agent_profile', 'list_agent_profiles', 'put_task_context', 'get_task_context', 'list_task_contexts', 'update_task_context_status', 'put_context_snapshot', 'get_context_snapshot', 'list_context_snapshots', 'mark_context_snapshots_revoked', 'put_task_revocation', 'list_task_revocations', 'find_active_tasks_referencing'):
+    setattr(PostgresStore,_name,tenant_method(getattr(RuntimeStoreMixin,_name)))

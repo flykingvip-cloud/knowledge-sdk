@@ -1,38 +1,845 @@
 name: tests
-on: [push, pull_request]
+'on':
+- push
+- pull_request
+permissions:
+  contents: read
 env:
   PYTHONPATH: src
 jobs:
   core:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - python: '3.9'
-            os: ubuntu-22.04
-          - python: '3.12'
-            os: ubuntu-24.04
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: PYTHONPATH=src python -S -W error::ResourceWarning -m unittest discover -s tests -t . -v
-      - run: PYTHONPATH=src python -S -W error::ResourceWarning -m tests.benchmark.runner --json
-  http-and-package:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: PYTHONPATH=src python -S -W error::ResourceWarning -m unittest discover -s tests -t . -v
+    - run: PYTHONPATH=src python -S -W error::ResourceWarning -m tests.benchmark.runner --json
+    timeout-minutes: 30
+  unit-suite:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - python: '3.9'
-            os: ubuntu-22.04
-          - python: '3.12'
-            os: ubuntu-24.04
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install -e '.[http,dev,mcp]'
-      - run: python -W error::ResourceWarning -m unittest discover -s tests -t . -v
-      - run: python -m build
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - run: python -W error::ResourceWarning -m unittest discover -s tests -t . -v
+  pytest-suite:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - run: python -W error::ResourceWarning -m pytest -q
+  package-suite:
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - run: python -m build
+    - run: python docs/acceptance/v2.1-align-wave1p5/verify_package.py dist/*.whl
+  golden-1:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Unmodified golden command 1
+      run: python -m tests.benchmark.runner --json
+  golden-2:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Unmodified golden command 2
+      run: python -m tests.benchmark.runner --legacy75 --json
+  golden-3:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Unmodified golden command 3
+      run: python -m tests.benchmark.runner --legacy100 --json
+  golden-4:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Unmodified golden command 4
+      run: python -m tests.benchmark.runner --engine postgres --json
+  golden-5:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Unmodified golden command 5
+      run: python -m tests.benchmark.runner --engine postgres --legacy75 --json
+  golden-6:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Unmodified golden command 6
+      run: python -m tests.benchmark.runner --engine postgres --legacy100 --json
+  contracts-ts-and-docker-sandbox:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - run: python docs/architecture/knowledge-sdk-alignment/contracts/validate_assets.py
+    - run: python docs/architecture/knowledge-sdk-alignment/validate_m1_manifest.py
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Locked dev-only TypeScript DTO mapping compile and execute
+      working-directory: docs/architecture/knowledge-sdk-alignment/contracts
+      run: 'npm ci --ignore-scripts --no-audit --no-fund
+
+        npx --no-install tsc --strict --noEmit --target ES2020 --module commonjs openbot-adapter-dto.d.ts uri-mapping.ts uri-mapping.test.ts
+
+        npx --no-install tsc --strict --target ES2020 --module commonjs --outDir /tmp/sdk22-ts-executed openbot-adapter-dto.d.ts
+        uri-mapping.ts uri-mapping.test.ts
+
+        node /tmp/sdk22-ts-executed/uri-mapping.test.js
+
+        '
+    - name: Actual isolated SQLite and PostgreSQL adapter sandbox image runs
+      if: matrix.python == '3.12'
+      run: python docs/acceptance/v2.1-align-wave1p5/docker_sandbox_probe.py --require --output align-wave1p5-ci-evidence
+    - uses: actions/upload-artifact@v4
+      if: always() && matrix.python == '3.12'
+      with:
+        name: align-wave1p5-sandbox-test
+        path: align-wave1p5-ci-evidence/
+    - name: Isolated non-publishing Docker build and live runtime probe
+      if: matrix.python == '3.12'
+      run: python docs/acceptance/v2.1-align-wave1/docker_probe.py --require --output align-wave1-ci-evidence
+    - uses: actions/upload-artifact@v4
+      if: always() && matrix.python == '3.12'
+      with:
+        name: align-wave1-image-test
+        path: align-wave1-ci-evidence/
+    - name: Actual isolated schema6 dual-engine nonroot readonly v2 Docker probes
+      if: matrix.python == '3.12'
+      run: python -W error::ResourceWarning docs/acceptance/v2.2-align-wave2/docker_wave2_probe.py --require --output wave2-docker-ci-evidence
+    - uses: actions/upload-artifact@v4
+      if: always() && matrix.python == '3.12'
+      with:
+        name: wave2-docker-test
+        path: wave2-docker-ci-evidence/
+  wave2-v6-golden-1:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Schema6 unchanged golden command 1
+      run: python -W error::ResourceWarning -m tests.wave2.run_golden_v6 --json
+  wave2-v6-golden-2:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Schema6 unchanged golden command 2
+      run: python -W error::ResourceWarning -m tests.wave2.run_golden_v6 --legacy75 --json
+  wave2-v6-golden-3:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Schema6 unchanged golden command 3
+      run: python -W error::ResourceWarning -m tests.wave2.run_golden_v6 --legacy100 --json
+  wave2-v6-golden-4:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Schema6 unchanged golden command 4
+      run: python -W error::ResourceWarning -m tests.wave2.run_golden_v6 --engine postgres --json
+  wave2-v6-golden-5:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Schema6 unchanged golden command 5
+      run: python -W error::ResourceWarning -m tests.wave2.run_golden_v6 --engine postgres --legacy75 --json
+  wave2-v6-golden-6:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Schema6 unchanged golden command 6
+      run: python -W error::ResourceWarning -m tests.wave2.run_golden_v6 --engine postgres --legacy100 --json
+  wave2-runtime:
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: sdk_align
+        ports:
+        - 127.0.0.1::5432
+        options: --health-cmd "pg_isready -U postgres -d sdk_align" --health-interval 5s --health-timeout 5s --health-retries
+          12
+    env:
+      PYTHONPATH: src:.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.9'
+          os: ubuntu-22.04
+        - python: '3.12'
+          os: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+    - run: python -m pip install -e '.[http,dev,mcp,postgres,oidc,parsers]' pytest
+    - name: Provision isolated non-superuser pgvector test role
+      env:
+        TEST_PG_PORT: ${{ job.services.postgres.ports[5432] }}
+      run: "python - <<'PYCODE'\nimport os, psycopg\nfrom pathlib import Path\ndsn='host=127.0.0.1 port='+os.environ['TEST_PG_PORT']+'\
+        \ dbname=sdk_align user=postgres'\nwith open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_TEST_PG_DSN='+dsn.replace('user=postgres','user=sdk_align')+'\\\
+        n')\nwith psycopg.connect(dsn,autocommit=True) as c:\n    c.execute('CREATE EXTENSION IF NOT EXISTS vector')\n   \
+        \ c.execute('CREATE ROLE sdk_align LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE')\n    c.execute('GRANT CREATE\
+        \ ON DATABASE sdk_align TO sdk_align')\n    c.execute('CREATE DATABASE openbot_fixture')\nfixture_dsn=dsn.replace('dbname=sdk_align','dbname=openbot_fixture')\n\
+        with psycopg.connect(fixture_dsn,autocommit=True) as c:\n    c.execute(Path('deploy/openbot-sandbox/init-fixture-postgres.sql').read_text())\n\
+        with open(os.environ['GITHUB_ENV'],'a') as file:\n    file.write('KNOWLEDGE_SDK_SANDBOX_TEST_DSN='+fixture_dsn.replace('user=postgres','user=fixture_runtime')+'\
+        \ options=-csearch_path=fixture_sdk,public\\n')\nPYCODE\n"
+    - name: Real dual-engine Wave2 migration, runtime and sandbox with sanitized captures
+      run: WAVE2_CAPTURE_OUTPUT=wave2-ci-captures python -W error::ResourceWarning -m unittest discover -s tests/wave2 -t
+        . -v
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: wave2-captures-${{ matrix.python }}
+        path: wave2-ci-captures/
+  v21-wave0-boundaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Development-only contract validators
+      run: python -m pip install 'openapi-spec-validator==0.9.0' pytest
+    - name: Architecture boundary and frozen M1/Schema v7 isolated-branch gate
+      run: |
+        set -euo pipefail
+        mkdir -p ${{ runner.temp }}/v21-ci-evidence
+        python scripts/verify_v21_boundaries.py | tee ${{ runner.temp }}/v21-ci-evidence/verify_v21_boundaries.json
+        python docs/acceptance/v2.2-align-wave2/verify_frozen.py | tee ${{ runner.temp }}/v21-ci-evidence/verify_frozen.json
+    - name: Isolated v21 sandbox cases under unittest and pytest
+      run: |
+        set -euo pipefail
+        PYTHONPATH=src:. python -W error::ResourceWarning -m unittest discover -s sandbox/v21_reuse_v1 -p '*cases.py' -v 2>&1 | tee ${{ runner.temp }}/v21-ci-evidence/sandbox-unittest.log
+        PYTHONPATH=src:. python -W error::ResourceWarning -m pytest sandbox/v21_reuse_v1/sandbox_cases.py sandbox/v21_reuse_v1/interop_cases.py sandbox/v21_reuse_v1/dry_run_cases.py -q 2>&1 | tee ${{ runner.temp }}/v21-ci-evidence/sandbox-pytest.log
+        PYTHONPATH=src:. python -W error::ResourceWarning -m unittest discover -s sandbox/v21_schema_v7 -p '*cases.py' -v 2>&1 | tee ${{ runner.temp }}/v21-ci-evidence/schema-v7-sandbox-unittest.log
+        PYTHONPATH=src:. python -W error::ResourceWarning -m pytest sandbox/v21_schema_v7/t01_t27_cases.py sandbox/v21_schema_v7/schema_v7_sandbox_cases.py -q 2>&1 | tee ${{ runner.temp }}/v21-ci-evidence/schema-v7-sandbox-pytest.log
+        PYTHONPATH=src:. python -W error::ResourceWarning -m unittest discover -s tests/wave7 -p '*cases.py' -v 2>&1 | tee ${{ runner.temp }}/v21-ci-evidence/wave7-core-v7-unittest.log
+        PYTHONPATH=src:. python -W error::ResourceWarning -m pytest tests/wave7 -q 2>&1 | tee ${{ runner.temp }}/v21-ci-evidence/wave7-core-v7-pytest.log
+    - name: Contract vectors, OpenAPI 3.1 structure, and strict TypeScript
+      run: |
+        set -euo pipefail
+        python -W error::ResourceWarning contracts/v21-reuse-v1/validate.py | tee ${{ runner.temp }}/v21-ci-evidence/python-vectors.json
+        python -W error::ResourceWarning -m openapi_spec_validator --schema 3.1 contracts/v21-reuse-v1/openapi-v3-draft.yaml | tee ${{ runner.temp }}/v21-ci-evidence/openapi-validation.log
+        npm ci --ignore-scripts --no-audit --no-fund --prefix contracts/v21-reuse-v1
+        contracts/v21-reuse-v1/node_modules/.bin/tsc -p contracts/v21-reuse-v1/tsconfig.json
+        node contracts/v21-reuse-v1/ts-generated/check.js | tee ${{ runner.temp }}/v21-ci-evidence/ts-vectors.json
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: v21-wave0-team-a-evidence
+        path: ${{ runner.temp }}/v21-ci-evidence/

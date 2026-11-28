@@ -200,12 +200,21 @@ class SearchHit:
     partial_notice: str = ""
     masking_summary: str = ""
     highlights: List[List[int]] = field(default_factory=list)
+    raw_score: Optional[float] = None
+    rerank_score: Optional[float] = None
+    calibrated_score: Optional[float] = None
+    reranker_id: str = ""
 
 @dataclass
 class SearchResponse:
     hits: List[SearchHit] = field(default_factory=list)
     mode: str = "keyword"
     candidate_budget_exhausted: bool = False
+    reranker_id: str = ""
+    calibrator_id: str = ""
+    calibration_applied: bool = False
+    filtered_by_threshold_count: int = 0
+    filtered_below_threshold: int = 0
 
     def __post_init__(self):
         if type(self.candidate_budget_exhausted) is not bool: raise ValidationError("Invalid candidate budget flag")
@@ -258,13 +267,14 @@ class KnowledgeScope(JsonContract):
     doc_ids: Tuple[str, ...] = ()
 
     def __post_init__(self):
-        if self.mode not in ("all_authorized", "spaces", "documents"):
+        if self.mode not in ("all_authorized", "spaces", "documents", "none"):
             raise ValidationError("Invalid scope mode")
         for key in ("kb_ids", "space_types", "doc_ids"):
             value = getattr(self, key)
             if not isinstance(value, (tuple, list)) or any(not isinstance(v, str) or not v for v in value):
                 raise ValidationError("Invalid scope selectors")
             object.__setattr__(self, key, tuple(value))
+        if self.mode == "none" and (self.kb_ids or self.space_types or self.doc_ids):raise ValidationError("Inconsistent none scope")
         if any(t not in tuple(s.value for s in SpaceType) for t in self.space_types):
             raise ValidationError("Invalid scope space type")
         if (self.mode == "all_authorized" and (self.kb_ids or self.space_types or self.doc_ids)
@@ -273,6 +283,7 @@ class KnowledgeScope(JsonContract):
             raise ValidationError("Inconsistent scope selectors")
 
     def contains(self, document: Document, kb: KnowledgeBase) -> bool:
+        if self.mode == "none": return False
         if self.mode == "all_authorized": return True
         if self.mode == "documents": return document.doc_id in self.doc_ids
         return (not self.kb_ids or kb.kb_id in self.kb_ids) and (not self.space_types or kb.space_type in self.space_types)
@@ -326,8 +337,10 @@ from .governance import ReviewDecision, ReleaseManifest, IssueResolution
 from .packs import PackItem, EvidencePack, PackVerificationReport, ExportResult
 
 # Tagged transport serialization avoids guessing model types or exposing pickle.
+from .runtime import ContextBudget, AgentProfile, TaskContext, SnapshotItem, ContextSnapshot, MidTaskRevocation
+
 _MODELS = {c.__name__: c for c in (Actor, KnowledgeBase, Document, DocumentVersion, Chunk,
-    DocumentACL, KnowledgeRef, MaterialReceipt, ExcerptPolicy, SearchHit, SearchResponse, RetrieveResponse, KnowledgeScope, ConsumerBinding, Attachment, GeneratedAnswer, KnowledgeAnswer, AgentIdentity, ResourceRights, PolicyRule, PolicyContext, PolicyDecision, ParsedKBURI, TextQuoteSelector, PdfBBoxSelector, TableCellSelector, SectionQuoteSelector, EvidenceAnchor, ParsedSpan, LayoutParseResult, EvidenceIssue, AuditEvent, AuditChainReport, OutboxEvent, DispatchSummary, WebhookSubscription, WebhookDelivery, UsageEvent, ImpactAlert, ReviewDecision, ReleaseManifest, IssueResolution, PackItem, EvidencePack, PackVerificationReport, ExportResult)}
+    ContextBudget, AgentProfile, TaskContext, SnapshotItem, ContextSnapshot, MidTaskRevocation, DocumentACL, KnowledgeRef, MaterialReceipt, ExcerptPolicy, SearchHit, SearchResponse, RetrieveResponse, KnowledgeScope, ConsumerBinding, Attachment, GeneratedAnswer, KnowledgeAnswer, AgentIdentity, ResourceRights, PolicyRule, PolicyContext, PolicyDecision, ParsedKBURI, TextQuoteSelector, PdfBBoxSelector, TableCellSelector, SectionQuoteSelector, EvidenceAnchor, ParsedSpan, LayoutParseResult, EvidenceIssue, AuditEvent, AuditChainReport, OutboxEvent, DispatchSummary, WebhookSubscription, WebhookDelivery, UsageEvent, ImpactAlert, ReviewDecision, ReleaseManifest, IssueResolution, PackItem, EvidencePack, PackVerificationReport, ExportResult)}
 def encode(value):
     if isinstance(value, Enum): return value.value
     if type(value).__name__ in _MODELS:
@@ -344,6 +357,7 @@ def decode(value):
     if isinstance(value, dict):
         value = dict(value); kind = value.pop("__type__", None)
         if kind=="__mapping__": return {k:decode(v) for k,v in value["items"]}
+        if kind=='KnowledgeBase':value.pop('_v2_space',None)
         data = {k: decode(v) for k,v in value.items()}
         try: return _MODELS[kind](**data) if kind in _MODELS else data
         except TypeError as exc: raise ValidationError("Invalid contract fields") from exc
