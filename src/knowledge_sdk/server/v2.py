@@ -77,6 +77,115 @@ def persist_v21_trace(store,actor,headers,path,method,request_id):
                        (tenant,at,'v21_trace',detail))
 
 
+
+V7_TO_V2_SPACE = {
+    'enterprise': ('enterprise_public', 'enterprise'),
+    'team': ('department', 'team'),
+    'personal': ('personal', 'private'),
+}
+V2_TO_V7_SPACE = {
+    'enterprise_public': 'enterprise',
+    'department': 'team',
+    'personal': 'personal',
+}
+
+
+def knowledge_base_from_v7_space(tenant_id, space_id, space_type, owner_id, status, name=None):
+    """Project a ks_v7_space row onto the frozen KnowledgeBase contract."""
+    mapping = V7_TO_V2_SPACE.get(space_type)
+    if mapping is None:
+        raise ValidationError('VALIDATION_ERROR')
+    v2_type, visibility = mapping
+    item = dict(
+        kb_id=space_id,
+        tenant_id=tenant_id,
+        name=space_id if name is None else name,
+        description='',
+        space_type=v2_type,
+        visibility=visibility,
+        governance_tier='l1_agile',
+        owner_user_id=owner_id,
+        owner_department_id='',
+        tags=[],
+        status='active' if status == 'active' else 'archived',
+        metadata={'schema_v7_space': True, 'v7_space_type': space_type, 'v7_status': status},
+        created_at='',
+        updated_at='',
+    )
+    return validate('KnowledgeBase', item)
+
+
+def enforce_v7_zero_kb_agent_ceiling(engine, tenant_id, space_id, space_type, agent_id):
+    """Layer 4 User ∩ Agent on a v7 space that has no ks_v7_kb row yet."""
+    if not agent_id:
+        return
+    import json
+    rows = engine.sql(
+        'SELECT allowed_space_ids, deny_personal_spaces, active FROM ks_v7_agent_profile WHERE tenant_id=? AND agent_id=?',
+        (tenant_id, agent_id),
+    )
+    if not rows:
+        raise PermissionDeniedError('PERMISSION_DENIED')
+    allowed_raw, deny_personal, active = rows[0]
+    if not active:
+        raise PermissionDeniedError('PERMISSION_DENIED')
+    if isinstance(allowed_raw, (list, tuple)):
+        allowed = list(allowed_raw)
+    else:
+        allowed = json.loads(allowed_raw) if allowed_raw else []
+    if space_id not in allowed:
+        raise PermissionDeniedError('PERMISSION_DENIED')
+    if deny_personal and space_type == 'personal':
+        raise PermissionDeniedError('PERMISSION_DENIED')
+
+
+def ensure_v7_tenant_and_principal(engine, tenant_id, user_id):
+    """Idempotently backfill ks_v7_tenant / ks_v7_principal for official (including non-syn_) ids."""
+    if not engine.sql('SELECT tenant_id FROM ks_v7_tenant WHERE tenant_id=?', (tenant_id,)):
+        engine.sql('INSERT INTO ks_v7_tenant(tenant_id, tenant_kind) VALUES(?,?)', (tenant_id, 'enterprise'))
+    if not engine.sql('SELECT user_id FROM ks_v7_principal WHERE tenant_id=? AND user_id=?', (tenant_id, user_id)):
+        engine.sql(
+            'INSERT INTO ks_v7_principal(tenant_id, user_id, issuer, subject_id, status, policy_generation) VALUES(?,?,?,?,?,1)',
+            (tenant_id, user_id, 'v2:' + tenant_id, user_id, 'active'),
+        )
+
+
+def mirror_created_v2_space_into_v7(engine, tenant_id, payload, owner_user_id, actor_user_id=None):
+    """Mirror spaces.create into ks_v7_space + owner member + eight grants + ks_v7_kb."""
+    from ..storage.schema_v7 import OFFICIAL_ACTIONS
+    space_id = payload['kb_id']
+    v7_type = V2_TO_V7_SPACE.get(payload['space_type'])
+    if v7_type is None:
+        raise ValidationError('VALIDATION_ERROR')
+    v7_status = 'active' if payload.get('status') == 'active' else 'archived'
+    ensure_v7_tenant_and_principal(engine, tenant_id, owner_user_id)
+    if actor_user_id and actor_user_id != owner_user_id:
+        ensure_v7_tenant_and_principal(engine, tenant_id, actor_user_id)
+    if not engine.sql('SELECT space_id FROM ks_v7_space WHERE tenant_id=? AND space_id=?', (tenant_id, space_id)):
+        engine.sql(
+            'INSERT INTO ks_v7_space(tenant_id, space_id, space_type, owner_id, status, policy_generation) VALUES(?,?,?,?,?,1)',
+            (tenant_id, space_id, v7_type, owner_user_id, v7_status),
+        )
+    if not engine.sql(
+        'SELECT user_id FROM ks_v7_space_member WHERE tenant_id=? AND space_id=? AND user_id=?',
+        (tenant_id, space_id, owner_user_id),
+    ):
+        engine.sql(
+            'INSERT INTO ks_v7_space_member(tenant_id, space_id, user_id, role) VALUES(?,?,?,?)',
+            (tenant_id, space_id, owner_user_id, 'owner'),
+        )
+    for action in OFFICIAL_ACTIONS:
+        engine.sql(
+            'INSERT OR REPLACE INTO ks_v7_grant(tenant_id, space_id, subject_id, action, allowed) VALUES(?,?,?,?,?)',
+            (tenant_id, space_id, owner_user_id, action, 1),
+        )
+    if not engine.sql('SELECT kb_id FROM ks_v7_kb WHERE tenant_id=? AND kb_id=?', (tenant_id, space_id)):
+        engine.sql(
+            'INSERT INTO ks_v7_kb(tenant_id, kb_id, space_id, home_space_id, archived) VALUES(?,?,?,?,0)',
+            (tenant_id, space_id, space_id, space_id),
+        )
+
+
 def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
     require_v6(client.store)
     if type(issuer) is not str or not issuer.strip():raise ValidationError('Explicit trusted v2 issuer required')
@@ -171,6 +280,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                                 if actor.user_id!=owner_id:
                                     grant=engine.sql('SELECT allowed FROM ks_v7_grant WHERE tenant_id=? AND space_id=? AND subject_id=? AND action=?',(actor.org_id,space_id,actor.user_id,action))
                                     if grant!=[(1,)]:raise PermissionDeniedError('PERMISSION_DENIED')
+                                agent=ctx.get('agent')
+                                if agent is not None:
+                                    enforce_v7_zero_kb_agent_ceiling(engine,actor.org_id,space_id,space_type,agent.agent_id)
                             return 'v7',engine
                     try:
                         return 'v6',check_space(space_id,manage=manage)
@@ -201,6 +313,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     def mutate():
                         kb=client.create_kb(actor,payload['name'],payload['visibility'],payload['kb_id'],space_type=payload['space_type'],owner_department_id=payload['owner_department_id'],owner_user_id=payload['owner_user_id'],governance_tier=payload['governance_tier'],**ctx)
                         v2_metadata.set_current(client.store,actor.org_id,kb.kb_id,{k:payload[k] for k in ('description','tags','status','metadata','created_at','updated_at')})
+                        engine=v7_engine()
+                        if engine is not None:
+                            mirror_created_v2_space_into_v7(engine,actor.org_id,payload,payload['owner_user_id'],actor.user_id)
                         return validate('KnowledgeBase',space(kb))
                     key=request.headers.get('idempotency-key')
                     if key is not None:
@@ -211,14 +326,34 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                 elif path=='/v2/spaces':
                     if body or request.url.query:raise ValidationError()
                     result=[]
+                    seen=set()
                     for kb in client.list_kbs(actor,**ctx):
                         try:check_space(kb.kb_id)
                         except PermissionDeniedError:continue
-                        result.append(space(kb))
+                        result.append(space(kb));seen.add(kb.kb_id)
+                    engine=v7_engine()
+                    if engine is not None:
+                        for row in engine.sql('SELECT space_id, space_type, owner_id, status FROM ks_v7_space WHERE tenant_id=?',(actor.org_id,)):
+                            space_id,space_type,owner_id,status=row
+                            if space_id in seen:continue
+                            try:authorize_official_space(space_id,manage=False)
+                            except PermissionDeniedError:continue
+                            result.append(knowledge_base_from_v7_space(actor.org_id,space_id,space_type,owner_id,status))
+                            seen.add(space_id)
                     for item in result:validate('KnowledgeBase',item)
                 elif path=='/v2/spaces/{kb_id}':
                     if body or request.url.query:raise ValidationError()
-                    result=space(check_space(request.path_params['kb_id']));schema='KnowledgeBase'
+                    kb_id=request.path_params['kb_id']
+                    try:
+                        result=space(check_space(kb_id));schema='KnowledgeBase'
+                    except NotFoundError:
+                        engine=v7_engine()
+                        if engine is None:raise
+                        rows=engine.sql('SELECT space_id, space_type, owner_id, status FROM ks_v7_space WHERE tenant_id=? AND space_id=?',(actor.org_id,kb_id))
+                        if not rows:raise
+                        authorize_official_space(kb_id,manage=False)
+                        space_id,space_type,owner_id,status=rows[0]
+                        result=knowledge_base_from_v7_space(actor.org_id,space_id,space_type,owner_id,status);schema='KnowledgeBase'
                 elif path=='/v2/spaces/{space_id}/members' and method=='GET':
                     # AUTH-V21-10A2 / spaces.members.list
                     if body or request.url.query:raise ValidationError()
@@ -246,6 +381,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     owned=handle.sql('SELECT home_space_id FROM ks_v7_kb WHERE tenant_id=? AND kb_id=?',(actor.org_id,kb_id))
                     if not owned:
                         raise PermissionDeniedError('PERMISSION_DENIED')
+                    home_space_id=owned[0][0]
+                    if home_space_id!=space_id:
+                        authorize_official_space(home_space_id,manage=True)
                     try:
                         handle.attach_kb(actor.org_id,kb_id,space_id,require_synthetic=False)
                     except SchemaV7Error as exc:
