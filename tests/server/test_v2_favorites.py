@@ -52,6 +52,21 @@ def _alice_context(agent=None):
     return ctx
 
 
+
+def _actor_context(user_id, tenant_id='syn_org_a'):
+    return dict(
+        request_id='wave10-test',
+        tenant_id=tenant_id,
+        actor=dict(
+            issuer=ISSUER, subject_id=user_id, actor_type='human',
+            roles=[], department_ids=[], ancestor_department_ids=[], org_roles=[],
+            clearance_level='internal', clearance_tags=[], policy_generation=1,
+            session_id='wave10-session',
+        ),
+        purpose='read',
+    )
+
+
 class SchemaV7FavoriteStoreCases(unittest.TestCase):
     def setUp(self):
         self.store, self.s = _make_sqlite_v7()
@@ -117,14 +132,14 @@ class V2FavoritesHttpCases(unittest.TestCase):
         self.admin = admin
         self.alice = alice
 
-    def wire(self, method, path, payload=None, *, ctx=None, headers=None, expected=200):
+    def wire(self, method, path, payload=None, *, ctx=None, headers=None, expected=200, force_body=False):
         from knowledge_sdk.server.v2_auth import signed_v2_headers
         ctx = _alice_context() if ctx is None else ctx
         raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode() if payload is not None else b''
         signed = signed_v2_headers(ctx, SECRET, method, path, raw)
         signed.update({'Content-Type': 'application/json'})
         signed.update(headers or {})
-        data = raw if method in ('POST', 'PUT', 'PATCH') else None
+        data = raw if method in ('POST', 'PUT', 'PATCH') or force_body else None
         request = Request(self.base + path, data=data, method=method, headers=signed)
         try:
             response = urlopen(request, timeout=15)
@@ -246,3 +261,114 @@ class CliFlagCases(unittest.TestCase):
         self.assertIn('/v2/spaces', v2_paths)
         self.assertIn('/v1/mcp', v2_paths)
         self.assertFalse(any(path.startswith('/v3/') for path in v2_paths))
+
+
+@unittest.skipUnless(HTTP, 'HTTP extras unavailable')
+class V2SpaceMembersAndBindHttpCases(V2FavoritesHttpCases):
+    """AUTH-V21-10A2: GET /v2/spaces/{space_id}/members and POST /v2/spaces/{space_id}/kbs:bind."""
+
+    def setUp(self):
+        super().setUp()
+        for org in ('syn_org_a', 'syn_org_b'):
+            for user, roles in (('syn_admin', ('admin',)), ('syn_alice', ()), ('syn_employee', ()), ('syn_bob', ())):
+                self.store.upsert_principal(IdentityPrincipal(org, user, org_roles=roles, clearance_level='internal'))
+        # A space_id that exists only in syn_org_a, for a true cross-tenant 403.
+        self.engine.create_space('syn_org_a', 'syn_unique_a', 'team', 'syn_alice')
+        self.engine.grant_all('syn_org_a', 'syn_unique_a', 'syn_alice')
+        self.engine.create_kb('syn_org_a', 'syn_unique_a_kb', 'syn_unique_a')
+
+    def test_list_members_happy_path(self):
+        listed = self.wire('GET', '/v2/spaces/syn_group_a/members')
+        self.assertEqual(listed['space_id'], 'syn_group_a')
+        self.assertTrue(isinstance(listed['items'], list))
+        by_user = {item['user_id']: item['role'] for item in listed['items']}
+        self.assertEqual(by_user.get('syn_alice'), 'owner')
+        enterprise = self.wire('GET', '/v2/spaces/syn_enterprise/members')
+        ids = {item['user_id'] for item in enterprise['items']}
+        self.assertGreaterEqual(ids, {'syn_admin', 'syn_alice', 'syn_bob', 'syn_employee'})
+
+    def test_list_members_cross_tenant_and_unauthorized_403(self):
+        # Personal-space anti-side-channel: alice is not the owner of syn_private.
+        self.wire('GET', '/v2/spaces/syn_private/members', expected=403)
+        # Bob is not a member of syn_group_a.
+        self.wire('GET', '/v2/spaces/syn_group_a/members', ctx=_actor_context('syn_bob'), expected=403)
+        # Cross-tenant: the unique space exists only in syn_org_a.
+        self.wire(
+            'GET', '/v2/spaces/syn_unique_a/members',
+            ctx=_actor_context('syn_alice', 'syn_org_b'),
+            expected=403,
+        )
+        # Owner of the personal space can still list members.
+        personal = self.wire('GET', '/v2/spaces/syn_private/members', ctx=_actor_context('syn_employee'))
+        by_user = {item['user_id']: item['role'] for item in personal['items']}
+        self.assertEqual(by_user.get('syn_employee'), 'owner')
+
+    def test_list_members_extra_field_400(self):
+        self.wire('GET', '/v2/spaces/syn_group_a/members?foo=1', expected=400)
+        self.wire('GET', '/v2/spaces/syn_group_a/members', payload={'extra': 1}, force_body=True, expected=400)
+
+    def test_bind_kb_happy_path(self):
+        detached = self.engine.detach_kb('syn_org_a', 'syn_group_a_kb')
+        self.assertIsNone(detached['space_id'])
+        bound = self.wire('POST', '/v2/spaces/syn_group_a/kbs:bind', {'kb_id': 'syn_group_a_kb'})
+        self.assertEqual(bound, {'ok': True, 'space_id': 'syn_group_a', 'kb_id': 'syn_group_a_kb'})
+        attached = self.engine.sql(
+            'SELECT space_id FROM ks_v7_kb WHERE tenant_id=? AND kb_id=?',
+            ('syn_org_a', 'syn_group_a_kb'),
+        )
+        self.assertEqual(attached[0][0], 'syn_group_a')
+        # Idempotent re-bind of an already-attached home KB is non-destructive.
+        again = self.wire('POST', '/v2/spaces/syn_group_a/kbs:bind', {'kb_id': 'syn_group_a_kb'})
+        self.assertEqual(again['ok'], True)
+
+    def test_bind_kb_cross_tenant_and_unauthorized_403(self):
+        # Alice has only a read grant on the enterprise space, not manage.
+        self.wire('POST', '/v2/spaces/syn_enterprise/kbs:bind', {'kb_id': 'syn_enterprise_kb'}, expected=403)
+        self.wire(
+            'POST', '/v2/spaces/syn_group_a/kbs:bind', {'kb_id': 'syn_group_a_kb'},
+            ctx=_actor_context('syn_bob'), expected=403,
+        )
+        self.wire(
+            'POST', '/v2/spaces/syn_unique_a/kbs:bind', {'kb_id': 'syn_unique_a_kb'},
+            ctx=_actor_context('syn_alice', 'syn_org_b'), expected=403,
+        )
+
+    def test_bind_kb_extra_and_missing_field_400(self):
+        self.wire(
+            'POST', '/v2/spaces/syn_group_a/kbs:bind',
+            {'kb_id': 'syn_group_a_kb', 'extra': 1}, expected=400,
+        )
+        self.wire('POST', '/v2/spaces/syn_group_a/kbs:bind', {}, expected=400)
+        self.wire('POST', '/v2/spaces/syn_group_a/kbs:bind?foo=1', {'kb_id': 'syn_group_a_kb'}, expected=400)
+
+    def test_seven_key_headers_persist_on_members_and_bind(self):
+        before = len(self._events())
+        self.wire('GET', '/v2/spaces/syn_group_a/members', headers=V21_HEADERS)
+        self.engine.detach_kb('syn_org_a', 'syn_group_a_kb')
+        self.wire('POST', '/v2/spaces/syn_group_a/kbs:bind', {'kb_id': 'syn_group_a_kb'}, headers=V21_HEADERS)
+        rows = self._events()
+        self.assertGreaterEqual(len(rows) - before, 2)
+        details = [json.loads(detail) for kind, detail in rows[before:]]
+        paths = {item['path'] for item in details}
+        self.assertIn('/v2/spaces/{space_id}/members', paths)
+        self.assertIn('/v2/spaces/{space_id}/kbs:bind', paths)
+        expected = {
+            'tenant_id': 'syn_org_a', 'user_id': 'syn_alice', 'agent_id': 'syn_agent',
+            'trace_id': 'syn_trace', 'run_id': 'syn_run', 'plan_id': 'syn_plan',
+            'policy_generation': '1',
+        }
+        for item in details:
+            if item['path'] in ('/v2/spaces/{space_id}/members', '/v2/spaces/{space_id}/kbs:bind'):
+                for key, value in expected.items():
+                    self.assertEqual(item[key], value, (item['path'], key))
+        mid = len(self._events())
+        partial = dict(V21_HEADERS)
+        partial.pop('X-V21-Plan-Id')
+        self.wire('GET', '/v2/spaces/syn_group_a/members', headers=partial)
+        self.assertEqual(len(self._events()), mid)
+
+    def test_official_colon_bind_path_is_mounted(self):
+        paths = {getattr(route, 'path', '') for route in self.app.routes}
+        self.assertIn('/v2/spaces/{space_id}/members', paths)
+        self.assertIn('/v2/spaces/{space_id}/kbs:bind', paths)
+        self.assertFalse(any(path.startswith('/v3/') for path in paths))

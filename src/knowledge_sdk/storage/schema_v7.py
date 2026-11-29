@@ -584,8 +584,9 @@ class SchemaV7(object):
         )
         return {'space_id': row[0][0] if row else None, 'archived': row[0][1] if row else None}
 
-    def attach_kb(self, tenant_id, kb_id, space_id):
-        self._require_syn(tenant_id, kb_id, space_id)
+    def attach_kb(self, tenant_id, kb_id, space_id, *, require_synthetic=True):
+        if require_synthetic:
+            self._require_syn(tenant_id, kb_id, space_id)
         try:
             self.sql(
                 'UPDATE ks_v7_kb SET space_id=? WHERE tenant_id=? AND kb_id=?',
