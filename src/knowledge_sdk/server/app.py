@@ -11,7 +11,7 @@ from ..exceptions import KnowledgeSDKError, PermissionDeniedError, NotFoundError
 from ..client.http_client import OPERATIONS
 from .auth import verify_headers, InMemoryReplayStore, extension_claims, _validate_secrets, _decode_object
 
-def create_app(client=None,auth_secret=None,dev_insecure=False,answer_generator=None,*,enable_ui=True,enable_demo_switcher=False,replay_store=None,fallback_secrets=(),ui_prefix="/ui",enable_mcp=False,default_mcp_purpose=Purpose.GROUND_INTERNAL_LLM,dsn=None,pg_rls=True,pgvector_dims=None,auth_mode="hmac",oidc_authenticator=None,scim_tokens=None,connectors=None,session_cookie_secure=True,enable_v2=False,v2_issuer=None):
+def create_app(client=None,auth_secret=None,dev_insecure=False,answer_generator=None,*,enable_ui=True,enable_demo_switcher=False,replay_store=None,fallback_secrets=(),ui_prefix="/ui",enable_mcp=False,default_mcp_purpose=Purpose.GROUND_INTERNAL_LLM,dsn=None,pg_rls=True,pgvector_dims=None,auth_mode="hmac",oidc_authenticator=None,scim_tokens=None,connectors=None,session_cookie_secure=True,enable_v2=False,v2_issuer=None,migrate=True):
     if type(enable_v2) is not bool:raise ValidationError('Invalid v2 enable flag')
     if enable_v2 and (not isinstance(v2_issuer,str) or not v2_issuer.strip()):raise ValidationError('Explicit trusted v2 issuer required')
     if enable_v2 and (dev_insecure or auth_mode!='hmac'):raise ValidationError('V2 requires the signed trusted gateway channel')
@@ -23,6 +23,7 @@ def create_app(client=None,auth_secret=None,dev_insecure=False,answer_generator=
         raise ValidationError("Demo switcher requires HMAC authentication, not dev_insecure")
     if auth_mode in ('hmac','dual') and not dev_insecure: _validate_secrets(auth_secret, fallback_secrets)
     if type(enable_mcp) is not bool:raise ValidationError('Invalid MCP enable flag')
+    if type(migrate) is not bool:raise ValidationError('Invalid migrate flag')
     default_mcp_purpose=Purpose(default_mcp_purpose)
     if enable_mcp and dev_insecure:raise ValidationError('MCP requires signed authentication')
     from ..ui.routes import normalize_ui_prefix, public_ui_path, route_path
@@ -32,10 +33,10 @@ def create_app(client=None,auth_secret=None,dev_insecure=False,answer_generator=
         if client is not None:raise ValidationError('Choose client or DSN, not both')
         from .postgres import postgres_client
         from .replay_pg import PostgresReplayStore
-        client=postgres_client(dsn,enable_rls=pg_rls,pgvector_dims=pgvector_dims);owned_client=True
+        client=postgres_client(dsn,enable_rls=pg_rls,pgvector_dims=pgvector_dims,migrate=migrate);owned_client=True
         try:
             if replay_store is None:
-                replay_store=PostgresReplayStore(dsn,enable_rls=pg_rls);owned_replay=True
+                replay_store=PostgresReplayStore(dsn,enable_rls=pg_rls,migrate=migrate);owned_replay=True
         except BaseException:client.store.close();raise
     if client is None:raise ValidationError('Client or DSN required')
     if enable_v2:

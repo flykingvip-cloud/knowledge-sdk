@@ -1,7 +1,9 @@
 """Owner-authorized, isolated nonproduction JSON v2 minimum runtime.
 
-Exactly eight routes. Explicit schema upgrade and trusted issuer configuration are
-required; no startup migration, jobs endpoint, scheduler or production cutover.
+The original eight Wave-2 routes remain, plus official /v2/favorites routes
+authorized by AUTH-V21-10A / DEFECT-P1-A02. Explicit schema upgrade and trusted
+issuer configuration are required; no startup migration, jobs endpoint,
+scheduler or production cutover. /v3 is never mounted here.
 """
 from __future__ import annotations
 from dataclasses import asdict
@@ -19,8 +21,60 @@ from ..storage import v2_metadata
 from .v2_auth import authenticate,current_identity,WireError
 
 ROUTES=(('POST','/v2/spaces'),('GET','/v2/spaces'),('GET','/v2/spaces/{kb_id}'),
+        ('GET','/v2/spaces/{space_id}/members'),('POST','/v2/spaces/{space_id}/kbs:bind'),
         ('POST','/v2/assets'),('GET','/v2/assets/{doc_id}'),('POST','/v2/assets/{doc_id}:rollback'),
-        ('POST','/v2/retrieval:search'),('POST','/v2/citations:verify'))
+        ('POST','/v2/retrieval:search'),('POST','/v2/citations:verify'),
+        ('PUT','/v2/favorites/{asset_id}'),('DELETE','/v2/favorites/{asset_id}'),('GET','/v2/favorites'))
+
+# Official seven-key X-V21-* tracing headers (AIExecutionTraceContext.headers()).
+V21_HEADER_TO_KEY=(
+    ('x-v21-tenant-id','tenant_id'),
+    ('x-v21-user-id','user_id'),
+    ('x-v21-agent-id','agent_id'),
+    ('x-v21-trace-id','trace_id'),
+    ('x-v21-run-id','run_id'),
+    ('x-v21-plan-id','plan_id'),
+    ('x-v21-policy-generation','policy_generation'),
+)
+
+
+def extract_v21_keys(headers):
+    keys={}
+    for header,key in V21_HEADER_TO_KEY:
+        value=headers.get(header)
+        if value is None or value=='':
+            continue
+        keys[key]=value
+    return keys
+
+
+def persist_v21_trace(store,actor,headers,path,method,request_id):
+    """Persist the official 7 keys into ks_v7_security_event when complete.
+
+    No-ops on schema v6 (table does not exist) or when any of the 7 headers
+    is missing. Raw X-V21-* values are never treated as authorization.
+    """
+    keys=extract_v21_keys(headers)
+    if len(keys)!=7 or actor is None:
+        return
+    from ..storage.migration_v6 import schema_version
+    if schema_version(store)!=7:
+        return
+    import json,time
+    detail=json.dumps(dict(keys,path=path,method=method,request_id=request_id or ''),sort_keys=True,separators=(',',':'))
+    tenant=actor.org_id
+    at=int(time.time())
+    if hasattr(store,'_pg'):
+        previous=getattr(store,'_tenant',None)
+        if previous!=tenant:
+            store._execute("SELECT set_config('app.current_org_id',%s,true)",(tenant,))
+        store._execute('INSERT INTO ks_v7_security_event(tenant_id, at, kind, detail) VALUES(%s,%s,%s,%s)',
+                       (tenant,at,'v21_trace',detail))
+        if previous!=tenant:
+            store._execute("SELECT set_config('app.current_org_id',%s,true)",(previous or '',))
+    else:
+        store._execute('INSERT INTO ks_v7_security_event(tenant_id, at, kind, detail) VALUES(?,?,?,?)',
+                       (tenant,at,'v21_trace',detail))
 
 
 def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
@@ -71,6 +125,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     request.state.actor=actor;request.state.agent=ctx['agent'];request.state.purpose=ctx['purpose']
                     return actor,ctx,types,task_scope
                 actor,ctx,types,task_scope=identity()
+                path=request.scope['route'].path
+                if path.startswith('/v2/spaces') or path.startswith('/v2/favorites'):
+                    persist_v21_trace(client.store,actor,request.headers,path,request.method,request_id)
                 def check_space(kb_id,*,write_access=False,manage=False):
                     kb=client._kb(actor,kb_id,write=write_access,admin=manage,**ctx)
                     if types and kb.space_type not in types:raise PermissionDeniedError('PERMISSION_DENIED')
@@ -85,7 +142,41 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     kb=check_space(d.kb_id)
                     if task_scope is not None and not task_scope.contains(d,kb):raise PermissionDeniedError()
                     return d
-                if request.url.query:raise ValidationError()
+                def v7_engine():
+                    from ..storage.migration_v6 import schema_version
+                    if schema_version(client.store)!=7:
+                        return None
+                    from ..storage.schema_v7 import SchemaV7
+                    return SchemaV7(client.store)
+                def authorize_official_space(space_id,*,manage=False):
+                    """Authorize a v7 space_id or a legacy v6 kb-as-space. Missing and cross-tenant are 403."""
+                    engine=v7_engine()
+                    action='manage_permissions' if manage else 'read'
+                    if engine is not None:
+                        spaces=engine.sql('SELECT space_id FROM ks_v7_space WHERE tenant_id=? AND space_id=?',(actor.org_id,space_id))
+                        if spaces:
+                            kwargs=dict(require_synthetic=False)
+                            agent=ctx.get('agent')
+                            if agent is not None:kwargs['agent_id']=agent.agent_id
+                            kbs=engine.sql('SELECT kb_id FROM ks_v7_kb WHERE tenant_id=? AND space_id=? ORDER BY kb_id',(actor.org_id,space_id))
+                            if kbs:
+                                decision=engine.authorize(actor.org_id,actor.user_id,kbs[0][0],action=action,**kwargs)
+                                if not decision.allowed:raise PermissionDeniedError('PERMISSION_DENIED')
+                            else:
+                                meta=engine.sql('SELECT space_type, owner_id, status FROM ks_v7_space WHERE tenant_id=? AND space_id=?',(actor.org_id,space_id))
+                                space_type,owner_id,status=meta[0]
+                                if space_type=='personal' and actor.user_id!=owner_id:raise PermissionDeniedError('PERMISSION_DENIED')
+                                if status in ('archived','pending_purge'):raise PermissionDeniedError('PERMISSION_DENIED')
+                                if manage and status=='frozen':raise PermissionDeniedError('PERMISSION_DENIED')
+                                if actor.user_id!=owner_id:
+                                    grant=engine.sql('SELECT allowed FROM ks_v7_grant WHERE tenant_id=? AND space_id=? AND subject_id=? AND action=?',(actor.org_id,space_id,actor.user_id,action))
+                                    if grant!=[(1,)]:raise PermissionDeniedError('PERMISSION_DENIED')
+                            return 'v7',engine
+                    try:
+                        return 'v6',check_space(space_id,manage=manage)
+                    except NotFoundError:
+                        raise PermissionDeniedError('PERMISSION_DENIED') from None
+                if request.url.query and request.scope['route'].path!='/v2/favorites':raise ValidationError()
                 payload=loads(body) if body else None
                 path=request.scope['route'].path
                 method=request.method
@@ -128,6 +219,38 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                 elif path=='/v2/spaces/{kb_id}':
                     if body or request.url.query:raise ValidationError()
                     result=space(check_space(request.path_params['kb_id']));schema='KnowledgeBase'
+                elif path=='/v2/spaces/{space_id}/members' and method=='GET':
+                    # AUTH-V21-10A2 / spaces.members.list
+                    if body or request.url.query:raise ValidationError()
+                    space_id=request.path_params['space_id']
+                    kind,handle=authorize_official_space(space_id,manage=False)
+                    if kind=='v7':
+                        rows=handle.sql('SELECT user_id, role FROM ks_v7_space_member WHERE tenant_id=? AND space_id=? ORDER BY user_id',(actor.org_id,space_id))
+                        items=[{'user_id':row[0],'role':row[1]} for row in rows]
+                    else:
+                        items=list(client.store.list_kb_members(actor.org_id,space_id))
+                    result=dict(space_id=space_id,items=items)
+                elif path=='/v2/spaces/{space_id}/kbs:bind' and method=='POST':
+                    # AUTH-V21-10A2 / spaces.kbs.bind
+                    # Official path uses a literal ":bind" suffix, same mount style as
+                    # /v2/assets/{doc_id}:rollback (Starlette/FastAPI add_api_route).
+                    from ..storage.schema_v7 import SchemaV7Error
+                    if request.url.query:raise ValidationError()
+                    if payload is None or type(payload) is not dict or set(payload)!={'kb_id'} or not isinstance(payload.get('kb_id'),str) or not payload['kb_id']:
+                        raise ValidationError()
+                    space_id=request.path_params['space_id']
+                    kb_id=payload['kb_id']
+                    kind,handle=authorize_official_space(space_id,manage=True)
+                    if kind!='v7':
+                        raise PermissionDeniedError('PERMISSION_DENIED')
+                    owned=handle.sql('SELECT home_space_id FROM ks_v7_kb WHERE tenant_id=? AND kb_id=?',(actor.org_id,kb_id))
+                    if not owned:
+                        raise PermissionDeniedError('PERMISSION_DENIED')
+                    try:
+                        handle.attach_kb(actor.org_id,kb_id,space_id,require_synthetic=False)
+                    except SchemaV7Error as exc:
+                        raise ValidationError(str(exc)) from exc
+                    result=dict(ok=True,space_id=space_id,kb_id=kb_id)
                 elif path=='/v2/assets':
                     validate('AssetIngestRequest',payload)
                     # This frozen request always creates a NEW document. A task
@@ -217,6 +340,66 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                             locator.update(char_start=0,char_end=0,page=anchor.pdf_bbox.page_no if anchor.pdf_bbox else 0,table_cell=anchor.table_cell.cell_ref if anchor.table_cell else None)
                     if section!=payload['section_path'] or locator!=payload['locator'] or delivered.title!=payload['title']:raise ValidationError()
                     result=dict(payload,masking_summary=summary,verification_status='verified');schema='EvidenceRecord'
+                elif path=='/v2/favorites/{asset_id}' and method=='PUT':
+                    from ..storage.schema_v7 import SchemaV7,SchemaV7Error
+                    asset_id=request.path_params['asset_id']
+                    if request.url.query:raise ValidationError()
+                    if payload is not None:
+                        if type(payload) is not dict:raise ValidationError()
+                        forbidden=set(payload)-{'version_id'}
+                        if forbidden:raise ValidationError()
+                        # version_id is accepted for contract compatibility but is
+                        # not persisted: ks_v7_favorite has no version column and
+                        # schema DDL is frozen.
+                    engine=SchemaV7(client.store)
+                    agent=ctx.get('agent')
+                    kwargs=dict(require_synthetic=False)
+                    if agent is not None:kwargs['agent_id']=agent.agent_id
+                    # Resolve the asset to a KB, then live-authorize read access.
+                    rows=engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?',(actor.org_id,asset_id))
+                    kb_id=rows[0][0] if rows else asset_id
+                    decision=engine.authorize(actor.org_id,actor.user_id,kb_id,action='read',asset_id=asset_id if rows else None,**kwargs)
+                    if not decision.allowed:raise PermissionDeniedError('PERMISSION_DENIED')
+                    try:
+                        engine.add_favorite(actor.org_id,actor.user_id,'asset',asset_id,require_synthetic=False)
+                    except SchemaV7Error as exc:
+                        raise ValidationError(str(exc)) from exc
+                    result=dict(tenant_id=actor.org_id,user_id=actor.user_id,target_type='asset',target_id=asset_id,state='available')
+                elif path=='/v2/favorites/{asset_id}' and method=='DELETE':
+                    from ..storage.schema_v7 import SchemaV7,SchemaV7Error
+                    asset_id=request.path_params['asset_id']
+                    if body or request.url.query:raise ValidationError()
+                    engine=SchemaV7(client.store)
+                    try:
+                        engine.remove_favorite(actor.org_id,actor.user_id,'asset',asset_id,require_synthetic=False)
+                    except SchemaV7Error as exc:
+                        raise ValidationError(str(exc)) from exc
+                    result=dict(ok=True,target_type='asset',target_id=asset_id)
+                elif path=='/v2/favorites' and method=='GET':
+                    from urllib.parse import parse_qs
+                    from ..storage.schema_v7 import SchemaV7,SchemaV7Error
+                    if body:raise ValidationError()
+                    raw_query=request.url.query
+                    space_id=None;space_type=None;include_unavailable=False
+                    if raw_query:
+                        parsed=parse_qs(raw_query,keep_blank_values=True)
+                        allowed={'space_id','space_type','include_unavailable'}
+                        if set(parsed)-allowed or any(len(v)!=1 for v in parsed.values()):
+                            raise ValidationError()
+                        space_id=parsed.get('space_id',[None])[0] or None
+                        space_type=parsed.get('space_type',[None])[0] or None
+                        flag=parsed.get('include_unavailable',['false'])[0]
+                        if flag not in ('true','false','1','0'):raise ValidationError()
+                        include_unavailable=flag in ('true','1')
+                    engine=SchemaV7(client.store)
+                    agent=ctx.get('agent')
+                    kwargs=dict(require_synthetic=False,include_unavailable=include_unavailable,space_id=space_id,space_type=space_type)
+                    if agent is not None:kwargs['agent_id']=agent.agent_id
+                    try:
+                        items=engine.list_favorites(actor.org_id,actor.user_id,**kwargs)
+                    except SchemaV7Error as exc:
+                        raise ValidationError(str(exc)) from exc
+                    result=dict(items=items)
                 else:raise WireError(404,'RESOURCE_NOT_FOUND')
                 if schema:validate(schema,result)
                 return JSONResponse(result)

@@ -5,8 +5,8 @@ from ..storage.postgres_store import PostgresStore
 from .replay_pg import PostgresReplayStore
 
 
-def postgres_client(dsn,*,enable_rls=True,pgvector_dims=None):
-    store=PostgresStore(dsn,enable_rls=enable_rls)
+def postgres_client(dsn,*,enable_rls=True,pgvector_dims=None,migrate=True):
+    store=PostgresStore(dsn,enable_rls=enable_rls,migrate=migrate)
     try:
         kwargs={}
         if pgvector_dims is not None:

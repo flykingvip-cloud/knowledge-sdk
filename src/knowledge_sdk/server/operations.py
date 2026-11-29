@@ -54,10 +54,17 @@ def mount_operations(app, client):
                 if client.store._execute('SELECT 1') != [(1,)]: raise ValueError()
                 query = 'SELECT COALESCE(MAX(version),0) FROM schema_migrations' if hasattr(client.store, '_pg') else 'PRAGMA user_version'
                 version=client.store._execute(query)
-                if version not in ([(5,)],[(6,)]): raise ValueError()
+                # AUTH-V21-10A / DEFECT-P1-A01: Schema v7 is a legal ready state.
+                # Unknown versions remain fail-closed (503).
+                if version not in ([(5,)],[(6,)],[(7,)]): raise ValueError()
                 if version==[(6,)]:
                     from ..storage.migration_v6 import validate_v6
                     validate_v6(client.store)
+                elif version==[(7,)]:
+                    from ..storage.migration_v6 import validate_v6
+                    from ..storage.migration_v7 import validate_v7
+                    validate_v6(client.store)
+                    validate_v7(client.store)
         except Exception:
             return JSONResponse({'status': 'not_ready'}, status_code=503, headers={'Cache-Control': 'no-store'})
         return JSONResponse({'status': 'ready'}, headers={'Cache-Control': 'no-store'})
