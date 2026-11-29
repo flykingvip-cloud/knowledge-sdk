@@ -651,12 +651,14 @@ class SchemaV7(object):
     # --- five-layer authorize ---
     def authorize(self, tenant_id, user_id, kb_id, action='read', asset_id=None, agent_id=None,
                   policy_generation=None, profile_generation=None, provider=None,
-                  claimed_tenant_id=None, email=None, task_scope=None, redaction_ok=True):
-        self._require_syn(tenant_id, user_id, kb_id)
-        if asset_id:
-            self._require_syn(asset_id)
-        if agent_id:
-            self._require_syn(agent_id)
+                  claimed_tenant_id=None, email=None, task_scope=None, redaction_ok=True,
+                  require_synthetic=True):
+        if require_synthetic:
+            self._require_syn(tenant_id, user_id, kb_id)
+            if asset_id:
+                self._require_syn(asset_id)
+            if agent_id:
+                self._require_syn(agent_id)
 
         # Layer 1 early: email must not be a permanent primary key.
         if email:
@@ -895,8 +897,9 @@ class SchemaV7(object):
         )
 
     # --- favorites (zero-copy pointers) ---
-    def add_favorite(self, tenant_id, user_id, target_type, target_id, **extra):
-        self._require_syn(tenant_id, user_id, target_id)
+    def add_favorite(self, tenant_id, user_id, target_type, target_id, *, require_synthetic=True, **extra):
+        if require_synthetic:
+            self._require_syn(tenant_id, user_id, target_id)
         if target_type not in FAVORITE_TARGET_TYPES:
             raise SchemaV7Error('INVALID_FAVORITE_TARGET')
         bad = FORBIDDEN_POINTER_FIELDS.intersection(extra)
@@ -906,6 +909,60 @@ class SchemaV7(object):
             'INSERT OR REPLACE INTO ks_v7_favorite(tenant_id, user_id, target_type, target_id) VALUES(?,?,?,?)',
             (tenant_id, user_id, target_type, target_id),
         )
+
+    def remove_favorite(self, tenant_id, user_id, target_type, target_id, *, require_synthetic=True):
+        if require_synthetic:
+            self._require_syn(tenant_id, user_id, target_id)
+        if target_type not in FAVORITE_TARGET_TYPES:
+            raise SchemaV7Error('INVALID_FAVORITE_TARGET')
+        self.sql(
+            'DELETE FROM ks_v7_favorite WHERE tenant_id=? AND user_id=? AND target_type=? AND target_id=?',
+            (tenant_id, user_id, target_type, target_id),
+        )
+
+    def list_favorite_pointers(self, tenant_id, user_id):
+        rows = self.sql(
+            'SELECT target_type, target_id FROM ks_v7_favorite WHERE tenant_id=? AND user_id=?',
+            (tenant_id, user_id),
+        )
+        return [{'target_type': row[0], 'target_id': row[1]} for row in rows]
+
+    def _favorite_space(self, tenant_id, target_type, target_id):
+        if target_type == 'asset':
+            rows = self.sql(
+                'SELECT k.home_space_id, s.space_type FROM ks_v7_asset a '
+                'JOIN ks_v7_kb k ON k.tenant_id=a.tenant_id AND k.kb_id=a.kb_id '
+                'JOIN ks_v7_space s ON s.tenant_id=k.tenant_id AND s.space_id=k.home_space_id '
+                'WHERE a.tenant_id=? AND a.asset_id=?',
+                (tenant_id, target_id),
+            )
+        else:
+            rows = self.sql(
+                'SELECT k.home_space_id, s.space_type FROM ks_v7_kb k '
+                'JOIN ks_v7_space s ON s.tenant_id=k.tenant_id AND s.space_id=k.home_space_id '
+                'WHERE k.tenant_id=? AND k.kb_id=?',
+                (tenant_id, target_id),
+            )
+        if not rows:
+            return None, None
+        return rows[0][0], rows[0][1]
+
+    def list_favorites(self, tenant_id, user_id, *, include_unavailable=False, space_id=None, space_type=None, **kwargs):
+        pointers = self.list_favorite_pointers(tenant_id, user_id)
+        hydrated = self.hydrate_favorites(tenant_id, user_id, pointers, **kwargs)
+        result = []
+        for item in hydrated:
+            if item.get('state') != 'available':
+                if include_unavailable and space_id is None and space_type is None:
+                    result.append(item)
+                continue
+            sid, stype = self._favorite_space(tenant_id, item['target_type'], item['target_id'])
+            if space_id is not None and sid != space_id:
+                continue
+            if space_type is not None and stype != space_type:
+                continue
+            result.append(item)
+        return result
 
     def hydrate_favorites(self, tenant_id, user_id, targets, **kwargs):
         if len(targets) > 100:
