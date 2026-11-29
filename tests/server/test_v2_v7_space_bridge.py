@@ -373,3 +373,80 @@ class V7SpaceBridgeHttpCases(unittest.TestCase):
         )
         self.assertEqual(personal['error']['code'], 'PERMISSION_DENIED')
         self.assertNotIn('syn_employee', json.dumps(personal))
+
+    def test_restricted_agent_cannot_see_dual_written_space_outside_profile(self):
+        # DEFECT-P1-R3-A01: v6 check_space must not bypass the v7 agent ceiling
+        # on a dual-written newly created space that is absent from the profile.
+        owner = _actor_context('syn_admin', org_roles=['admin'])
+        space_id = 'syn_dual_denied_wave12'
+        payload = dict(
+            kb_id=space_id,
+            tenant_id='syn_org_a',
+            name='wave12 denied slot',
+            description='dual-written space outside agent profile',
+            space_type='personal',
+            visibility='private',
+            governance_tier='l1_agile',
+            owner_user_id='syn_admin',
+            owner_department_id='',
+            tags=['wave12'],
+            status='active',
+            metadata={'origin': 'test'},
+            created_at='2026-11-29T12:00:00Z',
+            updated_at='2026-11-29T12:00:00Z',
+        )
+        created = self.wire('POST', '/v2/spaces', payload, ctx=owner)
+        self.assertEqual(created['kb_id'], space_id)
+        self.assertTrue(
+            self.engine.sql(
+                'SELECT space_id FROM ks_v7_space WHERE tenant_id=? AND space_id=?',
+                ('syn_org_a', space_id),
+            )
+        )
+        self.assertEqual(self.wire('GET', '/v2/spaces/' + space_id, ctx=owner)['kb_id'], space_id)
+        restricted = _actor_context('syn_admin', org_roles=['admin'], agent='syn_ceiling_agent')
+        listed = self.wire('GET', '/v2/spaces', ctx=restricted)
+        self.assertNotIn(space_id, {item['kb_id'] for item in listed})
+        denied_get = self.wire('GET', '/v2/spaces/' + space_id, ctx=restricted, expected=403)
+        self.assertEqual(denied_get['error']['code'], 'PERMISSION_DENIED')
+        denied_members = self.wire('GET', '/v2/spaces/' + space_id + '/members', ctx=restricted, expected=403)
+        self.assertEqual(denied_members['error']['code'], 'PERMISSION_DENIED')
+
+    def test_pre_registered_slot_is_visible_after_create(self):
+        # Positive: an Agent with the slot ID already in allowed_space_ids and
+        # allowed_kb_ids can list, get, and members.list it after creating it.
+        slot_id = 'syn_slot_wave12'
+        self.client.register_agent_profile(self.admin, 'syn_slot_agent', max_clearance_level='internal')
+        self.engine.upsert_agent(
+            'syn_org_a', 'syn_slot_agent',
+            allowed_space_ids=[slot_id],
+            allowed_kb_ids=[slot_id],
+            allowed_space_types=['personal', 'team'],
+            deny_personal_spaces=False,
+        )
+        agent_ctx = _actor_context('syn_admin', org_roles=['admin'], agent='syn_slot_agent')
+        payload = dict(
+            kb_id=slot_id,
+            tenant_id='syn_org_a',
+            name='wave12 pre-registered slot',
+            description='slot id pre-registered on agent profile',
+            space_type='personal',
+            visibility='private',
+            governance_tier='l1_agile',
+            owner_user_id='syn_admin',
+            owner_department_id='',
+            tags=['wave12'],
+            status='active',
+            metadata={'origin': 'test'},
+            created_at='2026-11-29T12:00:00Z',
+            updated_at='2026-11-29T12:00:00Z',
+        )
+        created = self.wire('POST', '/v2/spaces', payload, ctx=agent_ctx)
+        self.assertEqual(created['kb_id'], slot_id)
+        listed = self.wire('GET', '/v2/spaces', ctx=agent_ctx)
+        self.assertIn(slot_id, {item['kb_id'] for item in listed})
+        fetched = self.wire('GET', '/v2/spaces/' + slot_id, ctx=agent_ctx)
+        self.assertEqual(fetched['kb_id'], slot_id)
+        members = self.wire('GET', '/v2/spaces/' + slot_id + '/members', ctx=agent_ctx)
+        self.assertEqual(members['space_id'], slot_id)
+        self.assertIn({'user_id': 'syn_admin', 'role': 'owner'}, members['items'])
