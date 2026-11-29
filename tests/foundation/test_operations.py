@@ -69,6 +69,38 @@ class OperationCases:
             self.c.store._execute('PRAGMA user_version=50');self.assertEqual(self.get('/v1/ready')[0],503);self.c.store._execute('PRAGMA user_version=5')
         self.assertEqual(self.get('/v1/ready')[0],200)
         self.c.store.close();status,body,_=self.get('/v1/ready');self.assertEqual(status,503);self.assertEqual(json.loads(body),{'status':'not_ready'})
+    def test_ready_accepts_schema_versions_5_6_7_and_rejects_unknown(self):
+        from knowledge_sdk.storage.migration_v6 import schema_version, upgrade_v6
+        from knowledge_sdk.storage.migration_v7 import upgrade_v7
+        status,body,_=self.get('/v1/ready')
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(body),{'status':'ready'})
+        self.assertEqual(schema_version(self.c.store),5)
+        upgrade_v6(self.c.store,owned_nonproduction=True)
+        self.assertEqual(schema_version(self.c.store),6)
+        status,body,_=self.get('/v1/ready')
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(body),{'status':'ready'})
+        upgrade_v7(self.c.store,owned_nonproduction=True)
+        self.assertEqual(schema_version(self.c.store),7)
+        status,body,_=self.get('/v1/ready')
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(body),{'status':'ready'})
+        if self.engine=='postgres':
+            self.c.store._execute('UPDATE schema_migrations SET version=50 WHERE version=7')
+            status,body,_=self.get('/v1/ready')
+            self.assertEqual(status,503)
+            self.assertEqual(json.loads(body),{'status':'not_ready'})
+            self.c.store._execute('UPDATE schema_migrations SET version=7 WHERE version=50')
+        else:
+            self.c.store._execute('PRAGMA user_version=8')
+            status,body,_=self.get('/v1/ready')
+            self.assertEqual(status,503)
+            self.assertEqual(json.loads(body),{'status':'not_ready'})
+            self.c.store._execute('PRAGMA user_version=7')
+        status,body,_=self.get('/v1/ready')
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(body),{'status':'ready'})
     def test_prometheus_auth_current_actor_and_no_labels(self):
         self.assertEqual(self.get('/metrics')[0],401)
         ordinary=replace(self.a,org_roles=())
