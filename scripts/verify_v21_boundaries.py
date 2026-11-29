@@ -40,6 +40,7 @@ ALLOWED_NEW_PREFIXES = (
     'src/knowledge_sdk/storage/migration_v7.py',
     'src/knowledge_sdk/storage/schema_v7.py',
     'tests/server/test_v2_favorites.py',
+    'tests/server/test_v2_v7_space_bridge.py',
 )
 # Wave-V21-7 isolated-branch authorization (AUTH-V21-07-CORE-V7):
 # these existing Schema v6 files may be edited so this branch can legally be
@@ -67,6 +68,14 @@ AUTHORIZED_V21_10_EDITS = frozenset({
     'src/knowledge_sdk/server/postgres.py',
     'src/knowledge_sdk/server/v2.py',
     'tests/foundation/test_operations.py',
+})
+
+# Wave-V21-11 isolated-branch authorization (AUTH-V21-11A):
+# official repair of DEFECT-P1-R2-A01 (Schema v7 space read/write unified
+# bridge on /v2/spaces). postgres_schema.sql, frozen contract pack,
+# v2_schemas.py, and the golden fixture stay byte-locked.
+AUTHORIZED_V21_11_EDITS = frozenset({
+    'src/knowledge_sdk/server/v2.py',
 })
 
 # Pre-existing 9940818b knowledge-domain modules the scanner ignores.
@@ -146,9 +155,9 @@ def baseline_bytes():
             if not raw.startswith(git('show', BASE + ':' + path)):
                 raise SystemExit('existing workflow bytes changed')
             continue
-        if path in AUTHORIZED_V7_STORAGE_EDITS or path in AUTHORIZED_V21_10_EDITS:
+        if path in AUTHORIZED_V7_STORAGE_EDITS or path in AUTHORIZED_V21_10_EDITS or path in AUTHORIZED_V21_11_EDITS:
             # Still count this baseline file in the 709 inventory; do not
-            # treat authorized Schema v7 or AUTH-V21-10A isolated-branch edits as drift.
+            # treat authorized Schema v7, AUTH-V21-10A, or AUTH-V21-11A isolated-branch edits as drift.
             checked += 1
             continue
         actual = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
