@@ -34,11 +34,11 @@ def parse_args(argv=None):
     args=parser.parse_args(argv)
     if args.enable_v2 and (not isinstance(args.v2_issuer,str) or not args.v2_issuer.strip()):
         parser.error('--enable-v2 requires --v2-issuer or KNOWLEDGE_V2_ISSUER')
-    return args
+    return parser, args
 
 
 def main():
-    args=parse_args()
+    parser,args=parse_args()
     oidc=None
     if args.auth_mode in ('oidc','dual'):
         if args.dev_insecure or args.demo_seed:parser.error('OIDC forbids insecure/demo modes')

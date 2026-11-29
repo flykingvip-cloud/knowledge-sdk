@@ -208,12 +208,12 @@ class V2FavoritesHttpCases(unittest.TestCase):
 class CliFlagCases(unittest.TestCase):
     def test_cli_flags_default_off_and_opt_in(self):
         from knowledge_sdk.server.cli import parse_args
-        default = parse_args([])
+        _, default = parse_args([])
         self.assertFalse(default.enable_v2)
         self.assertFalse(default.enable_mcp)
         self.assertFalse(default.no_migrate)
         self.assertTrue(default.pg_rls)
-        opted = parse_args([
+        _, opted = parse_args([
             '--enable-v2', '--v2-issuer', ISSUER,
             '--enable-mcp', '--no-migrate', '--no-pg-rls',
         ])
