@@ -354,3 +354,22 @@ class V7SpaceBridgeHttpCases(unittest.TestCase):
         self.wire('GET', '/v2/spaces/syn_empty_team/members', ctx=agent_ctx, expected=403)
         listed = self.wire('GET', '/v2/spaces', ctx=agent_ctx)
         self.assertNotIn('syn_empty_team', {item['kb_id'] for item in listed})
+
+    def test_bind_unauthorized_kb_returns_403_not_400(self):
+        # DEFECT-P1-R2-A02: binding a KB whose home is another space must not
+        # surface attach_kb ATTACH_HOME_MISMATCH as 400 VALIDATION_ERROR.
+        denied = self.wire(
+            'POST', '/v2/spaces/syn_group_a/kbs:bind',
+            {'kb_id': 'syn_group_b_kb'}, expected=403,
+        )
+        self.assertEqual(denied['error']['code'], 'PERMISSION_DENIED')
+        self.assertEqual(denied['error']['message'], 'Request unavailable')
+        self.assertNotIn('ATTACH_HOME_MISMATCH', json.dumps(denied))
+        self.assertNotIn('VALIDATION_ERROR', json.dumps(denied))
+        # A personal-home KB is likewise 403, with no owner leak.
+        personal = self.wire(
+            'POST', '/v2/spaces/syn_group_a/kbs:bind',
+            {'kb_id': 'syn_private_kb'}, expected=403,
+        )
+        self.assertEqual(personal['error']['code'], 'PERMISSION_DENIED')
+        self.assertNotIn('syn_employee', json.dumps(personal))

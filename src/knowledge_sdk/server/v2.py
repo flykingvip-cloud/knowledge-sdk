@@ -381,6 +381,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     owned=handle.sql('SELECT home_space_id FROM ks_v7_kb WHERE tenant_id=? AND kb_id=?',(actor.org_id,kb_id))
                     if not owned:
                         raise PermissionDeniedError('PERMISSION_DENIED')
+                    home_space_id=owned[0][0]
+                    if home_space_id!=space_id:
+                        authorize_official_space(home_space_id,manage=True)
                     try:
                         handle.attach_kb(actor.org_id,kb_id,space_id,require_synthetic=False)
                     except SchemaV7Error as exc:
