@@ -41,6 +41,7 @@ ALLOWED_NEW_PREFIXES = (
     'src/knowledge_sdk/storage/schema_v7.py',
     'tests/server/test_v2_favorites.py',
     'tests/server/test_v2_v7_space_bridge.py',
+    'tests/server/test_v22_wave_a1_audit_governance.py',
 )
 # Wave-V21-7 isolated-branch authorization (AUTH-V21-07-CORE-V7):
 # these existing Schema v6 files may be edited so this branch can legally be
@@ -70,6 +71,11 @@ AUTHORIZED_V21_10_EDITS = frozenset({
     'tests/foundation/test_operations.py',
 })
 
+# Wave-V22-A1 isolated-branch authorization (AUTH-V22-PHARMA-UAT-STAGE1-LAUNCH):
+# ENH-V21-AUDIT-01 independent 403 persist plus two zero-DDL read-only
+# governance routes. postgres_schema.sql, frozen contract pack, v2_schemas.py,
+# and the golden fixture stay byte-locked. Edits stay in v2.py (already
+# authorized) and this new focused test module.
 # Wave-V21-11 isolated-branch authorization (AUTH-V21-11A):
 # official repair of DEFECT-P1-R2-A01 (Schema v7 space read/write unified
 # bridge on /v2/spaces). postgres_schema.sql, frozen contract pack,

@@ -1,9 +1,10 @@
 """Owner-authorized, isolated nonproduction JSON v2 minimum runtime.
 
 The original eight Wave-2 routes remain, plus official /v2/favorites routes
-authorized by AUTH-V21-10A / DEFECT-P1-A02. Explicit schema upgrade and trusted
-issuer configuration are required; no startup migration, jobs endpoint,
-scheduler or production cutover. /v3 is never mounted here.
+authorized by AUTH-V21-10A / DEFECT-P1-A02, the Wave-V21-11/12 space bridge,
+and Wave-V22-A1 read-only audit/space-kb governance routes (AUTH-V22-PHARMA-UAT-STAGE1-LAUNCH).
+Explicit schema upgrade and trusted issuer configuration are required; no startup
+migration, jobs endpoint, scheduler or production cutover. /v3 is never mounted here.
 """
 from __future__ import annotations
 from dataclasses import asdict
@@ -21,9 +22,10 @@ from ..storage import v2_metadata
 from .v2_auth import authenticate,current_identity,WireError
 
 ROUTES=(('POST','/v2/spaces'),('GET','/v2/spaces'),('GET','/v2/spaces/{kb_id}'),
-        ('GET','/v2/spaces/{space_id}/members'),('POST','/v2/spaces/{space_id}/kbs:bind'),
+        ('GET','/v2/spaces/{space_id}/members'),('GET','/v2/spaces/{space_id}/kbs'),('POST','/v2/spaces/{space_id}/kbs:bind'),
         ('POST','/v2/assets'),('GET','/v2/assets/{doc_id}'),('POST','/v2/assets/{doc_id}:rollback'),
         ('POST','/v2/retrieval:search'),('POST','/v2/citations:verify'),
+        ('GET','/v2/audit/events'),
         ('PUT','/v2/favorites/{asset_id}'),('DELETE','/v2/favorites/{asset_id}'),('GET','/v2/favorites'))
 
 # Official seven-key X-V21-* tracing headers (AIExecutionTraceContext.headers()).
@@ -48,22 +50,35 @@ def extract_v21_keys(headers):
     return keys
 
 
-def persist_v21_trace(store,actor,headers,path,method,request_id):
-    """Persist the official 7 keys into ks_v7_security_event when complete.
+V21_TRACE_DETAIL_KEYS=('tenant_id','user_id','agent_id','trace_id','run_id','plan_id','policy_generation','path','method','request_id','decision','http_status','reason_code','detail')
+_V21_LEAK_RE=__import__('re').compile(r'(?i)(password\s*=|passwd\s*=|postgres(?:ql)?://[^/\s]*:|dsn\s*=)')
 
-    No-ops on schema v6 (table does not exist) or when any of the 7 headers
-    is missing. Raw X-V21-* values are never treated as authorization.
-    """
-    keys=extract_v21_keys(headers)
-    if len(keys)!=7 or actor is None:
-        return
-    from ..storage.migration_v6 import schema_version
-    if schema_version(store)!=7:
-        return
-    import json,time
-    detail=json.dumps(dict(keys,path=path,method=method,request_id=request_id or ''),sort_keys=True,separators=(',',':'))
-    tenant=actor.org_id
-    at=int(time.time())
+
+def v21_trace_enabled(path):
+    return path.startswith('/v2/spaces') or path.startswith('/v2/favorites')
+
+
+def redact_v21_trace_payload(payload):
+    """Keep official 7 keys plus audit fields; never store DSN/password material."""
+    redacted={}
+    for key in V21_TRACE_DETAIL_KEYS:
+        if key not in payload:
+            continue
+        value=payload[key]
+        if key=='http_status':
+            if value in (200,403) and type(value) is int:
+                redacted[key]=value
+            continue
+        if type(value) is not str:
+            continue
+        if key=='detail' and _V21_LEAK_RE.search(value):
+            redacted[key]='[redacted]'
+        else:
+            redacted[key]=value[:200] if key=='detail' else value
+    return redacted
+
+
+def _insert_v21_trace_row(store,tenant,at,detail):
     if hasattr(store,'_pg'):
         previous=getattr(store,'_tenant',None)
         if previous!=tenant:
@@ -75,6 +90,178 @@ def persist_v21_trace(store,actor,headers,path,method,request_id):
     else:
         store._execute('INSERT INTO ks_v7_security_event(tenant_id, at, kind, detail) VALUES(?,?,?,?)',
                        (tenant,at,'v21_trace',detail))
+
+
+def _insert_v21_trace_independent(store,tenant,at,detail):
+    """Commit one v21_trace row on a connection that is not the business transaction."""
+    if hasattr(store,'_pg'):
+        params=None
+        try:
+            info=getattr(store.db,'info',None)
+            getter=getattr(info,'get_parameters',None) if info is not None else None
+            if getter is not None:
+                params=dict(getter())
+        except Exception:
+            params=None
+        if not params:
+            _insert_v21_trace_row(store,tenant,at,detail)
+            return
+        conn=None
+        try:
+            conn=store._pg.connect(**params,autocommit=True,connect_timeout=10)
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT set_config('app.current_org_id',%s,true)",(tenant,))
+                    cur.execute('INSERT INTO ks_v7_security_event(tenant_id, at, kind, detail) VALUES(%s,%s,%s,%s)',
+                                (tenant,at,'v21_trace',detail))
+        finally:
+            if conn is not None:
+                conn.close()
+        return
+    # SQLite allows only one IMMEDIATE writer. The official deny path runs
+    # after runtime_transaction() has rolled back, so a new autocommit
+    # insert on the same store is an independent transaction. A second
+    # connection would block on the still-open business write lock.
+    _insert_v21_trace_row(store,tenant,at,detail)
+
+
+def persist_v21_trace(store,actor,headers,path,method,request_id,*,decision=None,http_status=None,reason_code=None,detail=None,independent=False):
+    """Persist the official 7 keys into ks_v7_security_event when complete.
+
+    No-ops on schema v6 (table does not exist) or when any of the 7 headers
+    is missing. Raw X-V21-* values are never treated as authorization.
+    When independent=True, the insert is committed on a separate connection
+    or a new transaction so a later business rollback cannot swallow it.
+    """
+    keys=extract_v21_keys(headers)
+    if len(keys)!=7 or actor is None:
+        return
+    from ..storage.migration_v6 import schema_version
+    if schema_version(store)!=7:
+        return
+    import json,time
+    payload=dict(keys,path=path,method=method,request_id=request_id or '')
+    if decision is not None:
+        payload['decision']=decision
+    if http_status is not None:
+        payload['http_status']=http_status
+    if reason_code is not None:
+        payload['reason_code']=reason_code
+    if detail is not None:
+        payload['detail']=detail if type(detail) is str else '[redacted]'
+    encoded=json.dumps(redact_v21_trace_payload(payload),sort_keys=True,separators=(',',':'))
+    tenant=actor.org_id
+    at=int(time.time())
+    if independent:
+        _insert_v21_trace_independent(store,tenant,at,encoded)
+    else:
+        _insert_v21_trace_row(store,tenant,at,encoded)
+
+
+def _parse_audit_time(value):
+    if type(value) is not str or not value or len(value)>64:
+        raise ValidationError()
+    if value.isdigit() and len(value)<=12:
+        return int(value)
+    from datetime import datetime
+    text=value[:-1]+'+00:00' if value.endswith('Z') else value
+    try:
+        return int(datetime.fromisoformat(text).timestamp())
+    except ValueError:
+        raise ValidationError() from None
+
+
+def parse_audit_event_query(request):
+    raw=request.query_params
+    names=list(raw.keys())
+    if len(names)!=len(set(names)):
+        raise ValidationError()
+    allowed={'user_id','agent_id','decision','trace_id','since','until','limit','offset'}
+    if set(names)-allowed:
+        raise ValidationError()
+    def token(name,maximum=128):
+        if name not in raw:
+            return None
+        value=raw[name]
+        if type(value) is not str or not value or len(value)>maximum or any(ord(c)<32 for c in value):
+            raise ValidationError()
+        return value
+    user_id=token('user_id')
+    agent_id=token('agent_id')
+    decision=token('decision',16)
+    if decision is not None and decision not in ('allow','deny'):
+        raise ValidationError()
+    trace_id=token('trace_id')
+    since=until=None
+    if 'since' in raw:
+        since=_parse_audit_time(raw['since'])
+    if 'until' in raw:
+        until=_parse_audit_time(raw['until'])
+    if since is not None and until is not None and until<since:
+        raise ValidationError()
+    limit=50
+    if 'limit' in raw:
+        if not raw['limit'].isdigit() or len(raw['limit'])>3:
+            raise ValidationError()
+        limit=int(raw['limit'])
+        if limit<1 or limit>200:
+            raise ValidationError()
+    offset=0
+    if 'offset' in raw:
+        if not raw['offset'].isdigit() or len(raw['offset'])>7:
+            raise ValidationError()
+        offset=int(raw['offset'])
+    return dict(user_id=user_id,agent_id=agent_id,decision=decision,trace_id=trace_id,since=since,until=until,limit=limit,offset=offset)
+
+
+def list_v21_audit_events(store,tenant_id,filters):
+    """Return redacted 7-key v21_trace rows for the current tenant only."""
+    from ..storage.migration_v6 import schema_version
+    if schema_version(store)!=7:
+        return [],0
+    sql="SELECT at, detail FROM ks_v7_security_event WHERE tenant_id=? AND kind='v21_trace'"
+    args=[tenant_id]
+    if filters['since'] is not None:
+        sql+=' AND at>=?';args.append(filters['since'])
+    if filters['until'] is not None:
+        sql+=' AND at<=?';args.append(filters['until'])
+    sql+=' ORDER BY seq'
+    if hasattr(store,'_pg'):
+        previous=getattr(store,'_tenant',None)
+        if previous!=tenant_id:
+            store._execute("SELECT set_config('app.current_org_id',%s,true)",(tenant_id,))
+        rows=store._execute(sql.replace('?','%s'),tuple(args))
+        if previous!=tenant_id:
+            store._execute("SELECT set_config('app.current_org_id',%s,true)",(previous or '',))
+    else:
+        rows=store._execute(sql,tuple(args))
+    import json
+    items=[]
+    for at,raw in rows:
+        try:
+            payload=json.loads(raw)
+        except (TypeError,ValueError):
+            continue
+        if type(payload) is not dict:
+            continue
+        event=redact_v21_trace_payload(payload)
+        event['at']=at
+        if filters['user_id'] is not None and event.get('user_id')!=filters['user_id']:
+            continue
+        if filters['agent_id'] is not None and event.get('agent_id')!=filters['agent_id']:
+            continue
+        if filters['trace_id'] is not None and event.get('trace_id')!=filters['trace_id']:
+            continue
+        if filters['decision'] is not None:
+            decision=event.get('decision')
+            if decision is None and event.get('http_status')==200:
+                decision='allow'
+            if decision!=filters['decision']:
+                continue
+        items.append(event)
+    total=len(items)
+    start=filters['offset']
+    return items[start:start+filters['limit']],total
 
 
 
@@ -223,6 +410,8 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
 
     async def route(request:Request):
         request_id=''
+        actor=None
+        path=request.scope['route'].path
         try:
             body=await request.body()
             context=authenticate(request,body,secret,fallback_secrets,replay_store,issuer)
@@ -235,8 +424,6 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     return actor,ctx,types,task_scope
                 actor,ctx,types,task_scope=identity()
                 path=request.scope['route'].path
-                if path.startswith('/v2/spaces') or path.startswith('/v2/favorites'):
-                    persist_v21_trace(client.store,actor,request.headers,path,request.method,request_id)
                 def check_space(kb_id,*,write_access=False,manage=False):
                     kb=client._kb(actor,kb_id,write=write_access,admin=manage,**ctx)
                     if types and kb.space_type not in types:raise PermissionDeniedError('PERMISSION_DENIED')
@@ -288,7 +475,7 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                         return 'v6',check_space(space_id,manage=manage)
                     except NotFoundError:
                         raise PermissionDeniedError('PERMISSION_DENIED') from None
-                if request.url.query and request.scope['route'].path!='/v2/favorites':raise ValidationError()
+                if request.url.query and request.scope['route'].path not in ('/v2/favorites','/v2/audit/events'):raise ValidationError()
                 payload=loads(body) if body else None
                 path=request.scope['route'].path
                 method=request.method
@@ -393,6 +580,25 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     except SchemaV7Error as exc:
                         raise ValidationError(str(exc)) from exc
                     result=dict(ok=True,space_id=space_id,kb_id=kb_id)
+                elif path=='/v2/spaces/{space_id}/kbs' and method=='GET':
+                    # AUTH-V22-PHARMA-UAT-STAGE1-LAUNCH / spaces.kbs.list
+                    # authorize_official_space first: missing and cross-tenant stay 403.
+                    if body or request.url.query:raise ValidationError()
+                    space_id=request.path_params['space_id']
+                    kind,handle=authorize_official_space(space_id,manage=False)
+                    if kind=='v7':
+                        rows=handle.sql('SELECT kb_id, home_space_id, archived FROM ks_v7_kb WHERE tenant_id=? AND space_id=? ORDER BY kb_id',(actor.org_id,space_id))
+                        items=[{'kb_id':row[0],'home_space_id':row[1],'archived':bool(row[2])} for row in rows]
+                    else:
+                        items=[{'kb_id':space_id,'home_space_id':space_id,'archived':False}]
+                    result=dict(space_id=space_id,items=items)
+                elif path=='/v2/audit/events' and method=='GET':
+                    # AUTH-V22-PHARMA-UAT-STAGE1-LAUNCH / audit.events.list
+                    # HMAC already ran; rows are strictly filtered to actor.org_id.
+                    if body:raise ValidationError()
+                    filters=parse_audit_event_query(request)
+                    items,total=list_v21_audit_events(client.store,actor.org_id,filters)
+                    result=dict(items=items,limit=filters['limit'],offset=filters['offset'],count=total)
                 elif path=='/v2/assets':
                     validate('AssetIngestRequest',payload)
                     # This frozen request always creates a NEW document. A task
@@ -544,6 +750,8 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     result=dict(items=items)
                 else:raise WireError(404,'RESOURCE_NOT_FOUND')
                 if schema:validate(schema,result)
+                if v21_trace_enabled(path):
+                    persist_v21_trace(client.store,actor,request.headers,path,request.method,request_id,decision='allow',http_status=200)
                 return JSONResponse(result)
         except WireError as exc:status,code=exc.status,exc.code
         except TamperedExcerptError:status,code=400,'TAMPERED_EXCERPT'
@@ -552,6 +760,11 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
         except NotFoundError:status,code=404,'RESOURCE_NOT_FOUND'
         except ConflictError as exc:status,code=409,'IDEMPOTENCY_CONFLICT' if str(exc)=='IDEMPOTENCY_CONFLICT' else 'CONFLICT'
         except Exception:status,code=503,'BACKEND_UNAVAILABLE'
+        if v21_trace_enabled(path) and status==403 and code=='PERMISSION_DENIED':
+            try:
+                persist_v21_trace(client.store,actor,request.headers,path,request.method,request_id,decision='deny',http_status=403,reason_code='PERMISSION_DENIED',detail='PERMISSION_DENIED',independent=True)
+            except Exception:
+                pass
         request.state.operation_error=code
         return JSONResponse({'error':{'code':code,'message':'Request unavailable','retryable':status==503,'request_id':request_id,'details':{}}},status_code=status)
 
