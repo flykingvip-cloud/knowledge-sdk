@@ -327,11 +327,13 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     if body or request.url.query:raise ValidationError()
                     result=[]
                     seen=set()
+                    engine=v7_engine()
                     for kb in client.list_kbs(actor,**ctx):
-                        try:check_space(kb.kb_id)
+                        try:
+                            check_space(kb.kb_id)
+                            if engine is not None and engine.sql('SELECT space_id FROM ks_v7_space WHERE tenant_id=? AND space_id=?',(actor.org_id,kb.kb_id)):authorize_official_space(kb.kb_id,manage=False)
                         except PermissionDeniedError:continue
                         result.append(space(kb));seen.add(kb.kb_id)
-                    engine=v7_engine()
                     if engine is not None:
                         for row in engine.sql('SELECT space_id, space_type, owner_id, status FROM ks_v7_space WHERE tenant_id=?',(actor.org_id,)):
                             space_id,space_type,owner_id,status=row
@@ -345,7 +347,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     if body or request.url.query:raise ValidationError()
                     kb_id=request.path_params['kb_id']
                     try:
-                        result=space(check_space(kb_id));schema='KnowledgeBase'
+                        kb=check_space(kb_id);engine=v7_engine()
+                        if engine is not None and engine.sql('SELECT space_id FROM ks_v7_space WHERE tenant_id=? AND space_id=?',(actor.org_id,kb_id)):authorize_official_space(kb_id,manage=False)
+                        result=space(kb);schema='KnowledgeBase'
                     except NotFoundError:
                         engine=v7_engine()
                         if engine is None:raise
