@@ -1,4 +1,4 @@
-"""AUTH-V22-PHARMA-UAT-STAGE1-LAUNCH / Wave-V22-A1: ENH-V21-AUDIT-01 and read-only governance APIs."""
+"""AUTH-V22-PHARMA-UAT-STAGE1-LAUNCH / STAGE2-E2E-CLOSURE: Wave-V22-A1/A2 audit persist and governance APIs."""
 from __future__ import annotations
 
 import importlib.util
@@ -138,6 +138,18 @@ class IndependentPersistCases(unittest.TestCase):
             pass
         self.assertEqual(self._rows(), [])
 
+    def test_v21_trace_enabled_covers_rag_and_ingest_paths(self):
+        from knowledge_sdk.server.v2 import v21_trace_enabled
+        for path in (
+            '/v2/spaces', '/v2/spaces/{kb_id}', '/v2/favorites', '/v2/favorites/{asset_id}',
+            '/v2/assets', '/v2/assets/{doc_id}', '/v2/assets/{doc_id}:rollback',
+            '/v2/retrieval:search', '/v2/citations:verify',
+        ):
+            self.assertTrue(v21_trace_enabled(path), path)
+        self.assertFalse(v21_trace_enabled('/v2/audit/events'))
+        self.assertFalse(v21_trace_enabled('/v3/assets'))
+        self.assertFalse(v21_trace_enabled('/v1/search'))
+
     def test_redact_drops_connection_material_and_unknown_keys(self):
         payload = self.redact_v21_trace_payload(dict(
             SEVEN_KEYS,
@@ -156,7 +168,7 @@ class IndependentPersistCases(unittest.TestCase):
 
 
 @unittest.skipUnless(HTTP, 'HTTP extras unavailable')
-class V22AuditGovernanceHttpCases(unittest.TestCase):
+class V22AuditHttpFixture(unittest.TestCase):
     def setUp(self):
         from knowledge_sdk.server.app import create_app
         from tests.foundation.helpers import live
@@ -222,6 +234,38 @@ class V22AuditGovernanceHttpCases(unittest.TestCase):
             "SELECT kind, detail FROM ks_v7_security_event WHERE kind='v21_trace' ORDER BY seq"
         )
 
+
+    def _v21(self, user='syn_admin', agent='syn_agent', trace='syn_trace_v22a2'):
+        return {
+            'X-V21-Tenant-Id': 'syn_org_a',
+            'X-V21-User-Id': user,
+            'X-V21-Agent-Id': agent,
+            'X-V21-Trace-Id': trace,
+            'X-V21-Run-Id': 'syn_run_v22a2',
+            'X-V21-Plan-Id': 'syn_plan_v22a2',
+            'X-V21-Policy-Generation': '1',
+        }
+
+    def _search_body(self, query='alpha'):
+        return dict(
+            query=query, mode='keyword', limit=10, scope={'mode': 'all'},
+            filters={'asset_types': [], 'tags': [], 'lifecycle_states': []},
+            rerank={'enabled': False, 'reranker_id': '', 'top_k': 40},
+            calibration={'enabled': False, 'min_calibrated_score': 0},
+        )
+
+    def _ingest_body(self, key, content='alpha evidence'):
+        return dict(
+            kb_id='primary', content=content, filename='fixture.txt',
+            asset_type='document', idempotency_key=key,
+        )
+
+    def _admin(self):
+        return _actor_context('syn_admin', org_roles=['admin'])
+
+
+@unittest.skipUnless(HTTP, 'HTTP extras unavailable')
+class V22AuditGovernanceHttpCases(V22AuditHttpFixture):
     def test_http_200_and_403_both_persist_complete_seven_key_trace(self):
         before = len(self._events())
         self.wire('GET', '/v2/spaces', headers=V21_HEADERS)
@@ -341,6 +385,191 @@ class V22AuditGovernanceHttpCases(unittest.TestCase):
         self.assertIn('/v2/spaces/{space_id}/kbs', paths)
         self.assertIn('/v2/spaces/{space_id}/kbs:bind', paths)
         self.assertFalse(any(path.startswith('/v3/') for path in paths))
+
+class V22A2RagAuditHttpCases(V22AuditHttpFixture):
+    """AUTH-V22-PHARMA-UAT-STAGE2-E2E-CLOSURE: ingest/search/citation traces and new audit filters."""
+
+    def test_assets_ingest_get_rollback_200_and_403_both_persist(self):
+        admin = self._admin()
+        allow_headers = self._v21(trace='syn_trace_ingest_allow')
+        created = self.wire(
+            'POST', '/v2/assets', self._ingest_body('wave22a2-ingest'),
+            ctx=admin, headers=dict(allow_headers, **{'Idempotency-Key': 'wave22a2-ingest'}),
+        )
+        doc = created['doc_id']
+        fetched = self.wire('GET', '/v2/assets/' + doc, ctx=admin, headers=allow_headers)
+        self.assertEqual(fetched['doc_id'], doc)
+        self.client.ingest(self.admin, 'primary', 'revised content', 'revised.txt', doc_id=doc)
+        rolled = self.wire(
+            'POST', '/v2/assets/' + doc + ':rollback', {'target_version': 1},
+            ctx=admin, headers=allow_headers,
+        )
+        self.assertEqual(rolled['doc_id'], doc)
+
+        deny_headers = self._v21(user='syn_alice', agent='syn_agent', trace='syn_trace_ingest_deny')
+        alice = _actor_context('syn_alice')
+        denied_get = self.wire('GET', '/v2/assets/' + doc, ctx=alice, headers=deny_headers, expected=403)
+        self.assertEqual(denied_get['error']['code'], 'PERMISSION_DENIED')
+        denied_ingest = self.wire(
+            'POST', '/v2/assets', self._ingest_body('wave22a2-denied'),
+            ctx=alice, headers=dict(deny_headers, **{'Idempotency-Key': 'wave22a2-denied'}),
+            expected=403,
+        )
+        self.assertEqual(denied_ingest['error']['code'], 'PERMISSION_DENIED')
+        denied_rollback = self.wire(
+            'POST', '/v2/assets/' + doc + ':rollback', {'target_version': 1},
+            ctx=alice, headers=deny_headers, expected=403,
+        )
+        self.assertEqual(denied_rollback['error']['code'], 'PERMISSION_DENIED')
+
+        details = [json.loads(detail) for kind, detail in self._events()]
+        by_trace = {}
+        for item in details:
+            by_trace.setdefault(item.get('trace_id'), []).append(item)
+        allow_rows = by_trace['syn_trace_ingest_allow']
+        deny_rows = by_trace['syn_trace_ingest_deny']
+        allow_paths = {item['path'] for item in allow_rows}
+        deny_paths = {item['path'] for item in deny_rows}
+        self.assertEqual(allow_paths, {'/v2/assets', '/v2/assets/{doc_id}', '/v2/assets/{doc_id}:rollback'})
+        self.assertEqual(deny_paths, {'/v2/assets', '/v2/assets/{doc_id}', '/v2/assets/{doc_id}:rollback'})
+        self.assertTrue(all(item['decision'] == 'allow' and item['http_status'] == 200 for item in allow_rows))
+        self.assertTrue(all(
+            item['decision'] == 'deny' and item['http_status'] == 403 and item['reason_code'] == 'PERMISSION_DENIED'
+            for item in deny_rows
+        ))
+        for item in allow_rows + deny_rows:
+            blob = json.dumps(item).lower()
+            self.assertNotIn('password=', blob)
+            self.assertNotIn('dsn=', blob)
+            self.assertNotIn(SECRET.lower(), blob)
+
+    def test_retrieval_and_citations_200_and_403_both_persist(self):
+        admin = self._admin()
+        allow_headers = self._v21(trace='syn_trace_rag_allow')
+        created = self.wire(
+            'POST', '/v2/assets', self._ingest_body('wave22a2-rag', 'alpha evidence'),
+            ctx=admin, headers=dict(allow_headers, **{'Idempotency-Key': 'wave22a2-rag'}),
+        )
+        doc = created['doc_id']
+        searched = self.wire('POST', '/v2/retrieval:search', self._search_body(), ctx=admin, headers=allow_headers)
+        hits = [hit for hit in searched['hits'] if hit['doc_id'] == doc]
+        self.assertTrue(hits)
+        hit = hits[0]
+        chunks = self.store.get_chunks(doc, created['version'])
+        chunk = next(c for c in chunks if c.chunk_id == hit['chunk_id'])
+        evidence = dict(
+            evidence_id='wave22a2-evidence', tenant_id='syn_org_a', kb_id='primary',
+            doc_id=doc, version=created['version'], version_id=created['version_id'],
+            chunk_id=hit['chunk_id'], anchor_id='', title=hit['title'],
+            section_path=list(chunk.section_path), excerpt=hit['excerpt'],
+            excerpt_hash=hit['excerpt_hash'], canonical_uri=hit['source_uri'],
+            locator=dict(page=0, char_start=chunk.start_offset, char_end=chunk.end_offset, table_cell=None),
+            masking_summary=hit['masking_summary'], verification_status='unverified',
+            hash_algorithm='sha256',
+        )
+        verified = self.wire('POST', '/v2/citations:verify', evidence, ctx=admin, headers=allow_headers)
+        self.assertEqual(verified['verification_status'], 'verified')
+
+        deny_headers = self._v21(user='syn_alice', trace='syn_trace_rag_deny')
+        alice = _actor_context('syn_alice')
+        denied_cite = self.wire('POST', '/v2/citations:verify', evidence, ctx=alice, headers=deny_headers, expected=403)
+        self.assertEqual(denied_cite['error']['code'], 'PERMISSION_DENIED')
+        cross = dict(evidence, tenant_id='syn_org_b')
+        denied_cross = self.wire(
+            'POST', '/v2/citations:verify', cross,
+            ctx=_actor_context('syn_alice', 'syn_org_b'),
+            headers=dict(deny_headers, **{'X-V21-Tenant-Id': 'syn_org_b', 'X-V21-Trace-Id': 'syn_trace_rag_cross'}),
+            expected=403,
+        )
+        self.assertEqual(denied_cross['error']['code'], 'PERMISSION_DENIED')
+
+        details = [json.loads(detail) for kind, detail in self._events()]
+        allow_rows = [item for item in details if item.get('trace_id') == 'syn_trace_rag_allow']
+        deny_rows = [item for item in details if item.get('trace_id') in ('syn_trace_rag_deny', 'syn_trace_rag_cross')]
+        allow_paths = {item['path'] for item in allow_rows}
+        self.assertIn('/v2/retrieval:search', allow_paths)
+        self.assertIn('/v2/citations:verify', allow_paths)
+        self.assertTrue(any(item['path'] == '/v2/citations:verify' and item['decision'] == 'allow' for item in allow_rows))
+        self.assertTrue(any(item['path'] == '/v2/retrieval:search' and item['decision'] == 'allow' and item['http_status'] == 200 for item in allow_rows))
+        self.assertTrue(deny_rows)
+        self.assertTrue(all(item['decision'] == 'deny' and item['http_status'] == 403 for item in deny_rows))
+        self.assertTrue(any(item['path'] == '/v2/citations:verify' for item in deny_rows))
+
+    def test_restricted_agent_retrieval_cannot_escalate(self):
+        admin = self._admin()
+        # Empty allowed_kb_ids is not a closed ceiling (policy only denies a
+        # non-empty allowlist miss). Bind this agent to an unrelated KB id.
+        self.client.register_agent_profile(
+            self.admin, 'syn_rag_denied_agent',
+            allowed_kb_ids=('syn_unrelated_kb',), max_clearance_level='internal',
+        )
+        created = self.wire(
+            'POST', '/v2/assets', self._ingest_body('wave22a2-ceiling', 'alpha evidence'),
+            ctx=admin, headers=dict(self._v21(trace='syn_trace_ceiling_allow'), **{'Idempotency-Key': 'wave22a2-ceiling'}),
+        )
+        doc = created['doc_id']
+        restricted = _actor_context('syn_admin', org_roles=['admin'], agent='syn_rag_denied_agent')
+        headers = self._v21(user='syn_admin', agent='syn_rag_denied_agent', trace='syn_trace_ceiling_deny')
+        denied_get = self.wire('GET', '/v2/assets/' + doc, ctx=restricted, headers=headers, expected=403)
+        self.assertEqual(denied_get['error']['code'], 'PERMISSION_DENIED')
+        listed = self.wire('POST', '/v2/retrieval:search', self._search_body(), ctx=restricted, headers=headers)
+        self.assertNotIn(doc, {hit['doc_id'] for hit in listed['hits']})
+        details = [json.loads(detail) for kind, detail in self._events()]
+        deny_get = [
+            item for item in details
+            if item.get('trace_id') == 'syn_trace_ceiling_deny' and item.get('path') == '/v2/assets/{doc_id}'
+        ]
+        self.assertEqual(len(deny_get), 1)
+        self.assertEqual(deny_get[0]['decision'], 'deny')
+        self.assertEqual(deny_get[0]['http_status'], 403)
+        search_rows = [
+            item for item in details
+            if item.get('trace_id') == 'syn_trace_ceiling_deny' and item.get('path') == '/v2/retrieval:search'
+        ]
+        self.assertEqual(len(search_rows), 1)
+        self.assertEqual(search_rows[0]['decision'], 'allow')
+        self.assertEqual(search_rows[0]['http_status'], 200)
+
+    def test_audit_events_new_path_method_status_filters(self):
+        admin = self._admin()
+        headers = self._v21(trace='syn_trace_filter')
+        created = self.wire(
+            'POST', '/v2/assets', self._ingest_body('wave22a2-filter', 'alpha evidence'),
+            ctx=admin, headers=dict(headers, **{'Idempotency-Key': 'wave22a2-filter'}),
+        )
+        self.wire('GET', '/v2/assets/' + created['doc_id'], ctx=admin, headers=headers)
+        self.wire('POST', '/v2/retrieval:search', self._search_body(), ctx=admin, headers=headers)
+        self.wire(
+            'GET', '/v2/assets/' + created['doc_id'],
+            ctx=_actor_context('syn_alice'),
+            headers=self._v21(user='syn_alice', trace='syn_trace_filter_deny'),
+            expected=403,
+        )
+        by_prefix = self.wire('GET', '/v2/audit/events?path_prefix=/v2/assets')
+        self.assertTrue(by_prefix['items'])
+        self.assertTrue(all(item['path'].startswith('/v2/assets') for item in by_prefix['items']))
+        self.assertTrue(any(item['path'] == '/v2/assets' for item in by_prefix['items']))
+        by_method = self.wire('GET', '/v2/audit/events?method=POST')
+        self.assertTrue(by_method['items'])
+        self.assertTrue(all(item['method'] == 'POST' for item in by_method['items']))
+        by_status = self.wire('GET', '/v2/audit/events?http_status=403')
+        self.assertTrue(by_status['items'])
+        self.assertTrue(all(item['http_status'] == 403 and item['decision'] == 'deny' for item in by_status['items']))
+        combined = self.wire('GET', '/v2/audit/events?path_prefix=/v2/retrieval:search&method=POST&http_status=200')
+        self.assertTrue(combined['items'])
+        self.assertTrue(all(
+            item['path'].startswith('/v2/retrieval:search') and item['method'] == 'POST' and item['http_status'] == 200
+            for item in combined['items']
+        ))
+        isolated = self.wire(
+            'GET', '/v2/audit/events?path_prefix=/v2/assets&method=POST&http_status=200',
+            ctx=_actor_context('syn_alice', 'syn_org_b'),
+        )
+        self.assertEqual(isolated['count'], 0)
+        self.wire('GET', '/v2/audit/events?method=PATCH', expected=400)
+        self.wire('GET', '/v2/audit/events?http_status=404', expected=400)
+        self.wire('GET', '/v2/audit/events?path_prefix=v2/assets', expected=400)
+        self.wire('GET', '/v2/audit/events?http_status=200&unknown=1', expected=400)
 
 
 if __name__ == '__main__':

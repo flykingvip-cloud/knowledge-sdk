@@ -55,7 +55,8 @@ _V21_LEAK_RE=__import__('re').compile(r'(?i)(password\s*=|passwd\s*=|postgres(?:
 
 
 def v21_trace_enabled(path):
-    return path.startswith('/v2/spaces') or path.startswith('/v2/favorites')
+    return (path.startswith('/v2/spaces') or path.startswith('/v2/favorites')
+            or path.startswith('/v2/assets') or path in ('/v2/retrieval:search','/v2/citations:verify'))
 
 
 def redact_v21_trace_payload(payload):
@@ -176,7 +177,7 @@ def parse_audit_event_query(request):
     names=list(raw.keys())
     if len(names)!=len(set(names)):
         raise ValidationError()
-    allowed={'user_id','agent_id','decision','trace_id','since','until','limit','offset'}
+    allowed={'user_id','agent_id','decision','trace_id','since','until','limit','offset','path_prefix','method','http_status'}
     if set(names)-allowed:
         raise ValidationError()
     def token(name,maximum=128):
@@ -211,7 +212,18 @@ def parse_audit_event_query(request):
         if not raw['offset'].isdigit() or len(raw['offset'])>7:
             raise ValidationError()
         offset=int(raw['offset'])
-    return dict(user_id=user_id,agent_id=agent_id,decision=decision,trace_id=trace_id,since=since,until=until,limit=limit,offset=offset)
+    path_prefix=token('path_prefix')
+    if path_prefix is not None and (not path_prefix.startswith('/') or len(path_prefix)>128):
+        raise ValidationError()
+    method=token('method',16)
+    if method is not None and method not in ('GET','POST','PUT','DELETE'):
+        raise ValidationError()
+    http_status=None
+    if 'http_status' in raw:
+        if raw['http_status'] not in ('200','403'):
+            raise ValidationError()
+        http_status=int(raw['http_status'])
+    return dict(user_id=user_id,agent_id=agent_id,decision=decision,trace_id=trace_id,since=since,until=until,limit=limit,offset=offset,path_prefix=path_prefix,method=method,http_status=http_status)
 
 
 def list_v21_audit_events(store,tenant_id,filters):
@@ -258,6 +270,12 @@ def list_v21_audit_events(store,tenant_id,filters):
                 decision='allow'
             if decision!=filters['decision']:
                 continue
+        if filters.get('path_prefix') is not None and not str(event.get('path') or '').startswith(filters['path_prefix']):
+            continue
+        if filters.get('method') is not None and event.get('method')!=filters['method']:
+            continue
+        if filters.get('http_status') is not None and event.get('http_status')!=filters['http_status']:
+            continue
         items.append(event)
     total=len(items)
     start=filters['offset']
