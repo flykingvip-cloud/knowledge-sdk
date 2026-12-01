@@ -197,3 +197,75 @@ class WaveA3SpaceAuthAnd503LogCases(unittest.TestCase):
         self.assertIn('[redacted]', joined)
         self.assertNotIn('TOP_SECRET_PASS_999', joined)
         self.assertNotIn('RAW_PW_888', joined)
+
+    def test_ingest_v2_asset_syncs_v7_asset_and_allows_favorite_add_and_list(self):
+        alice_ctx = _actor_context('syn_alice')
+        bob_ctx = _actor_context('syn_bob')
+        space_id = 'syn_alice_ingest_space'
+        space_payload = dict(
+            kb_id=space_id,
+            tenant_id='syn_org_a',
+            name='alice ingest space',
+            description='wave a4 ingest fav sync',
+            space_type='personal',
+            visibility='private',
+            governance_tier='l1_agile',
+            owner_user_id='syn_alice',
+            owner_department_id='',
+            tags=['wave22'],
+            status='active',
+            metadata={'origin': 'test'},
+            created_at='2026-12-01T00:00:00Z',
+            updated_at='2026-12-01T00:00:00Z',
+        )
+        created_space = self.wire('POST', '/v2/spaces', space_payload, ctx=alice_ctx)
+        self.assertEqual(created_space['kb_id'], space_id)
+
+        ingested = self.wire(
+            'POST',
+            '/v2/assets',
+            dict(
+                kb_id=space_id,
+                content='Wave A4 pharma clinical trial note.',
+                filename='wave_a4_note.md',
+                asset_type='document',
+                idempotency_key='',
+            ),
+            ctx=alice_ctx,
+        )
+        doc_id = ingested['doc_id']
+        v7_rows = self.engine.sql(
+            'SELECT kb_id, resource_kind FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?',
+            ('syn_org_a', doc_id),
+        )
+        self.assertEqual(v7_rows, [(space_id, 'knowledge_file')])
+
+        fav = self.wire('PUT', f'/v2/favorites/{doc_id}', ctx=alice_ctx, expected=200)
+        self.assertEqual(fav['target_id'], doc_id)
+        self.assertEqual(fav['state'], 'available')
+
+        listed = self.wire('GET', '/v2/favorites', ctx=alice_ctx, expected=200)
+        self.assertIn(doc_id, [item['target_id'] for item in listed['items']])
+
+        # Unauthorized user stays 403
+        self.wire('PUT', f'/v2/favorites/{doc_id}', ctx=bob_ctx, expected=403)
+
+        # Fallback path for pre-fix documents present in `documents` but missing in `ks_v7_asset`
+        alice_actor = Actor('syn_alice', 'syn_org_a', org_roles=(), clearance_level='internal', policy_generation='1')
+        legacy_ver = self.client.ingest(alice_actor, space_id, 'Legacy pre-fix doc.', 'legacy.md')
+        legacy_doc_id = legacy_ver.doc_id
+        self.assertEqual(
+            self.engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?', ('syn_org_a', legacy_doc_id)),
+            [],
+        )
+        self.wire('PUT', f'/v2/favorites/{legacy_doc_id}', ctx=bob_ctx, expected=403)
+        self.assertEqual(
+            self.engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?', ('syn_org_a', legacy_doc_id)),
+            [],
+        )
+        legacy_fav = self.wire('PUT', f'/v2/favorites/{legacy_doc_id}', ctx=alice_ctx, expected=200)
+        self.assertEqual(legacy_fav['state'], 'available')
+        self.assertEqual(
+            self.engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?', ('syn_org_a', legacy_doc_id)),
+            [(space_id,)],
+        )

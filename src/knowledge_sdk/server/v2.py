@@ -465,6 +465,18 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                         return None
                     from ..storage.schema_v7 import SchemaV7
                     return SchemaV7(client.store)
+                def sync_v7_asset_for_doc(tenant_id,doc_id,kb_id):
+                    engine=v7_engine()
+                    if engine is None:
+                        return False
+                    if not engine.sql('SELECT 1 FROM ks_v7_kb WHERE tenant_id=? AND kb_id=?',(tenant_id,kb_id)):
+                        return False
+                    if not engine.sql('SELECT 1 FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?',(tenant_id,doc_id)):
+                        engine.sql(
+                            'INSERT INTO ks_v7_asset(tenant_id, asset_id, kb_id, resource_kind, folder_id, ref_id) VALUES(?,?,?,?,?,?)',
+                            (tenant_id,doc_id,kb_id,'knowledge_file',None,None),
+                        )
+                    return True
                 def authorize_official_space(space_id,*,manage=False):
                     """Authorize a v7 space_id or a legacy v6 kb-as-space. Missing and cross-tenant are 403."""
                     engine=v7_engine()
@@ -634,6 +646,7 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                         identity();check_space(payload['kb_id'],write_access=True)
                     def mutate():
                         v=client.ingest(actor,payload['kb_id'],payload['content'],payload['filename'],metadata={'asset_type':payload['asset_type']},**ctx)
+                        sync_v7_asset_for_doc(actor.org_id,v.doc_id,payload['kb_id'])
                         return validate('DocumentWriteResponse',write(actor,v,ctx=ctx))
                     result=(PersistentIdempotencyStore(client.store,actor.org_id).execute(method,path,key,dict(actor=actor.user_id,agent=context.get('agent',{}).get('agent_id'),purpose=context['purpose'],payload=payload),authorize=authorize,mutate=mutate) if key is not None else mutate())
                     check_doc(result['doc_id'])
@@ -726,9 +739,22 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     if agent is not None:kwargs['agent_id']=agent.agent_id
                     # Resolve the asset to a KB, then live-authorize read access.
                     rows=engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?',(actor.org_id,asset_id))
-                    kb_id=rows[0][0] if rows else asset_id
-                    decision=engine.authorize(actor.org_id,actor.user_id,kb_id,action='read',asset_id=asset_id if rows else None,**kwargs)
+                    doc_kb_id=None
+                    doc_in_v7_kb=False
+                    if not rows:
+                        try:
+                            doc=client.store.get_document(asset_id)
+                        except NotFoundError:
+                            doc=None
+                        if doc is not None and doc.org_id==actor.org_id:
+                            if engine.sql('SELECT 1 FROM ks_v7_kb WHERE tenant_id=? AND kb_id=?',(actor.org_id,doc.kb_id)):
+                                doc_kb_id=doc.kb_id
+                                doc_in_v7_kb=True
+                    kb_id=rows[0][0] if rows else (doc_kb_id if doc_kb_id is not None else asset_id)
+                    decision=engine.authorize(actor.org_id,actor.user_id,kb_id,action='read',asset_id=asset_id if (rows or doc_in_v7_kb) else None,**kwargs)
                     if not decision.allowed:raise PermissionDeniedError('PERMISSION_DENIED')
+                    if not rows and doc_in_v7_kb:
+                        sync_v7_asset_for_doc(actor.org_id,asset_id,kb_id)
                     try:
                         engine.add_favorite(actor.org_id,actor.user_id,'asset',asset_id,require_synthetic=False)
                     except SchemaV7Error as exc:
