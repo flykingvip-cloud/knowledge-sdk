@@ -751,7 +751,7 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                                 doc_kb_id=doc.kb_id
                                 doc_in_v7_kb=True
                     kb_id=rows[0][0] if rows else (doc_kb_id if doc_kb_id is not None else asset_id)
-                    decision=engine.authorize(actor.org_id,actor.user_id,kb_id,action='read',asset_id=asset_id if (rows or doc_in_v7_kb) else None,**kwargs)
+                    decision=engine.authorize(actor.org_id,actor.user_id,kb_id,action='read',asset_id=asset_id if rows else None,**kwargs)
                     if not decision.allowed:raise PermissionDeniedError('PERMISSION_DENIED')
                     if not rows and doc_in_v7_kb:
                         sync_v7_asset_for_doc(actor.org_id,asset_id,kb_id)

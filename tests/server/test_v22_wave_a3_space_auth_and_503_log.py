@@ -269,3 +269,27 @@ class WaveA3SpaceAuthAnd503LogCases(unittest.TestCase):
             self.engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?', ('syn_org_a', legacy_doc_id)),
             [(space_id,)],
         )
+
+    def test_favorites_add_fallback_with_restricted_agent_when_v7_asset_missing(self):
+        # Simulate pre-fix document present in `documents` + `ks_v7_kb` but missing in `ks_v7_asset`,
+        # accessed by a restricted agent whose allowed_kb_ids includes `syn_kb_beta` (without fine asset_ids).
+        admin_actor = Actor('syn_admin', 'syn_org_a', org_roles=('admin', 'manage_org'), department_ids=('syn_dept',), managed_department_ids=('syn_dept',), clearance_level='internal', policy_generation='1')
+        alice_actor = Actor('syn_alice', 'syn_org_a', org_roles=(), department_ids=('syn_dept',), clearance_level='internal', policy_generation='1')
+        self.store.upsert_principal(IdentityPrincipal('syn_org_a', 'syn_admin', org_roles=('admin', 'manage_org'), department_ids=('syn_dept',), clearance_level='internal'))
+        self.store.upsert_principal(IdentityPrincipal('syn_org_a', 'syn_alice', org_roles=(), department_ids=('syn_dept',), clearance_level='internal'))
+        self.client.create_kb(admin_actor, 'syn_kb_beta', 'team', kb_id='syn_kb_beta', space_type='department', owner_department_id='syn_dept', owner_user_id='syn_alice')
+        legacy_ver = self.client.ingest(admin_actor, 'syn_kb_beta', 'Pre-fix doc in multi-kb team space.', 'beta_legacy.md')
+        legacy_doc_id = legacy_ver.doc_id
+        self.assertEqual(
+            self.engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?', ('syn_org_a', legacy_doc_id)),
+            [],
+        )
+        beta_ctx = _actor_context('syn_alice', agent='syn_beta_agent')
+        beta_ctx['actor']['department_ids'] = ['syn_dept']
+        fav = self.wire('PUT', f'/v2/favorites/{legacy_doc_id}', ctx=beta_ctx, expected=200)
+        self.assertEqual(fav['target_id'], legacy_doc_id)
+        self.assertEqual(fav['state'], 'available')
+        self.assertEqual(
+            self.engine.sql('SELECT kb_id FROM ks_v7_asset WHERE tenant_id=? AND asset_id=?', ('syn_org_a', legacy_doc_id)),
+            [('syn_kb_beta',)],
+        )
