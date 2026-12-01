@@ -9,6 +9,7 @@ migration, jobs endpoint, scheduler or production cutover. /v3 is never mounted 
 from __future__ import annotations
 from dataclasses import asdict
 import hashlib
+import logging
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from ..contracts.models import KnowledgeScope,KnowledgeRef
@@ -20,6 +21,8 @@ from ..storage.migration_v6 import require_v6,version_id
 from ..storage.persistent_contracts import PersistentIdempotencyStore
 from ..storage import v2_metadata
 from .v2_auth import authenticate,current_identity,WireError
+
+logger=logging.getLogger(__name__)
 
 ROUTES=(('POST','/v2/spaces'),('GET','/v2/spaces'),('GET','/v2/spaces/{kb_id}'),
         ('GET','/v2/spaces/{space_id}/members'),('GET','/v2/spaces/{space_id}/kbs'),('POST','/v2/spaces/{space_id}/kbs:bind'),
@@ -474,8 +477,8 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                             if agent is not None:kwargs['agent_id']=agent.agent_id
                             kbs=engine.sql('SELECT kb_id FROM ks_v7_kb WHERE tenant_id=? AND space_id=? ORDER BY kb_id',(actor.org_id,space_id))
                             if kbs:
-                                decision=engine.authorize(actor.org_id,actor.user_id,kbs[0][0],action=action,**kwargs)
-                                if not decision.allowed:raise PermissionDeniedError('PERMISSION_DENIED')
+                                if not any(engine.authorize(actor.org_id,actor.user_id,kb_id,action=action,**kwargs).allowed for (kb_id,) in kbs):
+                                    raise PermissionDeniedError('PERMISSION_DENIED')
                             else:
                                 meta=engine.sql('SELECT space_type, owner_id, status FROM ks_v7_space WHERE tenant_id=? AND space_id=?',(actor.org_id,space_id))
                                 space_type,owner_id,status=meta[0]
@@ -777,7 +780,13 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
         except PermissionDeniedError:status,code=403,'PERMISSION_DENIED'
         except NotFoundError:status,code=404,'RESOURCE_NOT_FOUND'
         except ConflictError as exc:status,code=409,'IDEMPOTENCY_CONFLICT' if str(exc)=='IDEMPOTENCY_CONFLICT' else 'CONFLICT'
-        except Exception:status,code=503,'BACKEND_UNAVAILABLE'
+        except Exception as exc:
+            status,code=503,'BACKEND_UNAVAILABLE'
+            raw_msg=str(exc)
+            if _V21_LEAK_RE.search(raw_msg):
+                logger.exception('v2 unhandled error request_id=%s path=%s detail=[redacted]',request_id,path,exc_info=(type(exc),RuntimeError('[redacted]'),exc.__traceback__))
+            else:
+                logger.exception('v2 unhandled error request_id=%s path=%s detail=%s',request_id,path,raw_msg[:200])
         if v21_trace_enabled(path) and status==403 and code=='PERMISSION_DENIED':
             try:
                 persist_v21_trace(client.store,actor,request.headers,path,request.method,request_id,decision='deny',http_status=403,reason_code='PERMISSION_DENIED',detail='PERMISSION_DENIED',independent=True)
