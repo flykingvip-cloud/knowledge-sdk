@@ -43,6 +43,7 @@ ALLOWED_NEW_PREFIXES = (
     'tests/server/test_v2_v7_space_bridge.py',
     'tests/server/test_v22_wave_a1_audit_governance.py',
     'tests/server/test_v22_wave_a3_space_auth_and_503_log.py',
+    'tests/server/test_v23_wave1_pharma_contract_and_freeze.py',
 )
 # Wave-V21-7 isolated-branch authorization (AUTH-V21-07-CORE-V7):
 # these existing Schema v6 files may be edited so this branch can legally be

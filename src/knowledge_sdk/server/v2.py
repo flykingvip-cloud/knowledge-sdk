@@ -25,11 +25,88 @@ from .v2_auth import authenticate,current_identity,WireError
 logger=logging.getLogger(__name__)
 
 ROUTES=(('POST','/v2/spaces'),('GET','/v2/spaces'),('GET','/v2/spaces/{kb_id}'),
+        ('POST','/v2/spaces/{space_id}:freeze'),('POST','/v2/spaces/{space_id}:unfreeze'),
         ('GET','/v2/spaces/{space_id}/members'),('GET','/v2/spaces/{space_id}/kbs'),('POST','/v2/spaces/{space_id}/kbs:bind'),
         ('POST','/v2/assets'),('GET','/v2/assets/{doc_id}'),('POST','/v2/assets/{doc_id}:rollback'),
         ('POST','/v2/retrieval:search'),('POST','/v2/citations:verify'),
         ('GET','/v2/audit/events'),
         ('PUT','/v2/favorites/{asset_id}'),('DELETE','/v2/favorites/{asset_id}'),('GET','/v2/favorites'))
+
+_PHARMA_RD_STAGES=frozenset({'target_discovery','preclinical','cmc','clinical','ind_nda','qa_gxp'})
+_PHARMA_CONFIDENTIALITY_TIERS=frozenset({'internal','confidential','restricted_gxp'})
+_FREEZE_ADMIN_ROLES=frozenset({'admin','org_admin','enterprise_admin','tenant_admin','platform_admin','compliance_officer','compliance','qa_compliance','owner'})
+
+
+def _validate_pharma_space_metadata(payload):
+    """Sync-V23-1: validate metadata.pharma when metadata.industry_module == 'pharma_rd'."""
+    import re
+    meta=payload.get('metadata')
+    if not isinstance(meta,dict) or meta.get('industry_module')!='pharma_rd':
+        return
+    pharma=meta.get('pharma')
+    if type(pharma) is not dict:
+        raise ValidationError('metadata.pharma object is required for pharma_rd')
+    pipeline_code=pharma.get('pipeline_code')
+    if type(pipeline_code) is not str or not re.fullmatch(r'[A-Z0-9][A-Z0-9_-]{1,63}',pipeline_code):
+        raise ValidationError('invalid metadata.pharma.pipeline_code')
+    indication=pharma.get('indication')
+    if type(indication) is not str or not 1<=len(indication.strip())<=120:
+        raise ValidationError('invalid metadata.pharma.indication')
+    rd_stage=pharma.get('rd_stage')
+    if type(rd_stage) is not str or rd_stage not in _PHARMA_RD_STAGES:
+        raise ValidationError('invalid metadata.pharma.rd_stage')
+    tier=pharma.get('confidentiality_tier')
+    if type(tier) is not str or tier not in _PHARMA_CONFIDENTIALITY_TIERS:
+        raise ValidationError('invalid metadata.pharma.confidentiality_tier')
+    if 'compliance_freeze' in pharma:
+        if pharma['compliance_freeze'] is not False:
+            raise ValidationError('compliance_freeze must be false on space creation')
+    else:
+        pharma['compliance_freeze']=False
+
+
+def _is_space_compliance_frozen(store,org_id,kb_id):
+    try:
+        cur=v2_metadata.current(store,org_id,kb_id)
+    except NotFoundError:
+        return False
+    meta=cur.get('metadata') if isinstance(cur,dict) else None
+    if not isinstance(meta,dict):
+        return False
+    pharma=meta.get('pharma')
+    if isinstance(pharma,dict) and pharma.get('compliance_freeze') is True:
+        return True
+    return meta.get('compliance_freeze') is True
+
+
+def _append_compliance_audit(store,actor,ctx,request_id,*,action,space_id,decision_effect,reason_code,reason='',doc_id=''):
+    import uuid
+    from datetime import datetime,timezone
+    from ..contracts.audit import AuditEvent
+    from ..contracts.policy import Purpose
+    now_iso=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    agent_id=getattr(ctx.get('agent'),'agent_id','') if isinstance(ctx,dict) else ''
+    event=AuditEvent(
+        event_id=f'evt-{uuid.uuid4().hex[:16]}',
+        org_id=actor.org_id,
+        seq_no=0,
+        prev_hash='0'*64,
+        event_hash='0'*64,
+        occurred_at=now_iso,
+        actor_id=actor.user_id,
+        agent_id=agent_id or '',
+        action=action,
+        purpose=Purpose.READ,
+        resource_uri=f'kb://{actor.org_id}/{space_id}',
+        doc_id=doc_id or '',
+        decision_effect=decision_effect,
+        reason_code=reason_code,
+        policy_generation=str(getattr(actor,'policy_generation',0) or 0),
+        request_id=request_id or '',
+        details={'excerpt_hash':hashlib.sha256((reason or '').encode('utf-8')).hexdigest(),'count':len(reason or '')},
+    )
+    store.append_audit_event(event)
+    return now_iso
 
 # Official seven-key X-V21-* tracing headers (AIExecutionTraceContext.headers()).
 V21_HEADER_TO_KEY=(
@@ -70,7 +147,7 @@ def redact_v21_trace_payload(payload):
             continue
         value=payload[key]
         if key=='http_status':
-            if value in (200,403) and type(value) is int:
+            if value in (200,403,409) and type(value) is int:
                 redacted[key]=value
             continue
         if type(value) is not str:
@@ -515,6 +592,7 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                 result=None;schema=None
                 if path=='/v2/spaces' and method=='POST':
                     validate('KnowledgeBase',payload)
+                    _validate_pharma_space_metadata(payload)
                     if task_scope is not None and task_scope.mode!='all_authorized':raise PermissionDeniedError()
                     if payload['tenant_id']!=actor.org_id:raise PermissionDeniedError('PERMISSION_DENIED')
                     if types and payload['space_type'] not in types:raise PermissionDeniedError('PERMISSION_DENIED')
@@ -578,6 +656,44 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                         authorize_official_space(kb_id,manage=False)
                         space_id,space_type,owner_id,status=rows[0]
                         result=knowledge_base_from_v7_space(actor.org_id,space_id,space_type,owner_id,status);schema='KnowledgeBase'
+                elif path in ('/v2/spaces/{space_id}:freeze','/v2/spaces/{space_id}:unfreeze') and method=='POST':
+                    from ..contracts.policy import DecisionEffect
+                    if request.url.query:raise ValidationError()
+                    if payload is None or type(payload) is not dict:raise ValidationError()
+                    reason=payload.get('reason')
+                    if type(reason) is not str or not 4<=len(reason.strip())<=500:raise ValidationError('reason must be 4-500 chars')
+                    space_id=request.path_params['space_id']
+                    authorize_official_space(space_id,manage=True)
+                    actor_roles=set(getattr(actor,'roles',()) or ())|set(getattr(actor,'org_roles',()) or ())
+                    if not (actor_roles&_FREEZE_ADMIN_ROLES):
+                        raise PermissionDeniedError('PERMISSION_DENIED')
+                    freezing=path.endswith(':freeze')
+                    cur=dict(v2_metadata.current(client.store,actor.org_id,space_id))
+                    meta=dict(cur.get('metadata') or {})
+                    pharma=dict(meta.get('pharma') or {})
+                    action='space.compliance_freeze' if freezing else 'space.compliance_unfreeze'
+                    now_iso=_append_compliance_audit(
+                        client.store,actor,ctx,request_id,
+                        action=action,space_id=space_id,
+                        decision_effect=DecisionEffect.ALLOW,
+                        reason_code='SPACE_COMPLIANCE_FROZEN' if freezing else 'SPACE_COMPLIANCE_UNFROZEN',
+                        reason=reason.strip(),
+                    )
+                    pharma['compliance_freeze']=freezing
+                    pharma['freeze_reason']=reason.strip()
+                    pharma['freeze_updated_by']=actor.user_id
+                    pharma['freeze_updated_at']=now_iso
+                    meta['pharma']=pharma
+                    cur['metadata']=meta
+                    v2_metadata.set_current(client.store,actor.org_id,space_id,cur)
+                    result=dict(
+                        ok=True,
+                        space_id=space_id,
+                        compliance_freeze=freezing,
+                        reason=reason.strip(),
+                        updated_by=actor.user_id,
+                        updated_at=now_iso,
+                    )
                 elif path=='/v2/spaces/{space_id}/members' and method=='GET':
                     # AUTH-V21-10A2 / spaces.members.list
                     if body or request.url.query:raise ValidationError()
@@ -639,6 +755,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     if task_scope is not None and task_scope.mode in ('none','documents'):raise PermissionDeniedError()
                     if request.url.query:raise ValidationError()
                     check_space(payload['kb_id'],write_access=True)
+                    if _is_space_compliance_frozen(client.store,actor.org_id,payload['kb_id']):
+                        request.state.frozen_audit=('asset.ingest',payload['kb_id'],'')
+                        raise WireError(409,'SPACE_COMPLIANCE_FROZEN')
                     key=request.headers.get('idempotency-key')
                     if key is not None and (not 1<=len(key)<=256 or payload['idempotency_key'] not in ('',key)):raise ValidationError()
                     # Legacy body key is not inferred as a header/retry authorization.
@@ -669,6 +788,9 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     schema='KnowledgeAsset'
                 elif path=='/v2/assets/{doc_id}:rollback':
                     validate('RollbackRequest',payload);d=check_doc(request.path_params['doc_id'])
+                    if _is_space_compliance_frozen(client.store,actor.org_id,d.kb_id):
+                        request.state.frozen_audit=('asset.rollback',d.kb_id,d.doc_id)
+                        raise WireError(409,'SPACE_COMPLIANCE_FROZEN')
                     v=client.rollback_document(actor,d.doc_id,payload['target_version'],**ctx)
                     result=write(actor,v,payload['target_version'],ctx=ctx);schema='DocumentWriteResponse'
                 elif path=='/v2/retrieval:search':
@@ -813,9 +935,24 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                 logger.exception('v2 unhandled error request_id=%s path=%s detail=[redacted]',request_id,path,exc_info=(type(exc),RuntimeError('[redacted]'),exc.__traceback__))
             else:
                 logger.exception('v2 unhandled error request_id=%s path=%s detail=%s',request_id,path,raw_msg[:200])
-        if v21_trace_enabled(path) and status==403 and code=='PERMISSION_DENIED':
+        if status==409 and code=='SPACE_COMPLIANCE_FROZEN' and actor is not None:
+            frozen_info=getattr(request.state,'frozen_audit',None)
+            if frozen_info:
+                try:
+                    from ..contracts.policy import DecisionEffect
+                    _append_compliance_audit(
+                        client.store,actor,ctx,request_id,
+                        action=frozen_info[0],space_id=frozen_info[1],
+                        decision_effect=DecisionEffect.DENY,
+                        reason_code='SPACE_COMPLIANCE_FROZEN',
+                        reason='Blocked write on compliance-frozen space',
+                        doc_id=frozen_info[2],
+                    )
+                except Exception:
+                    pass
+        if v21_trace_enabled(path) and ((status==403 and code=='PERMISSION_DENIED') or (status==409 and code=='SPACE_COMPLIANCE_FROZEN')):
             try:
-                persist_v21_trace(client.store,actor,request.headers,path,request.method,request_id,decision='deny',http_status=403,reason_code='PERMISSION_DENIED',detail='PERMISSION_DENIED',independent=True)
+                persist_v21_trace(client.store,actor,request.headers,path,request.method,request_id,decision='deny',http_status=status,reason_code=code,detail=code,independent=True)
             except Exception:
                 pass
         request.state.operation_error=code
