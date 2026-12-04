@@ -26,7 +26,6 @@ from urllib.request import Request, urlopen
 
 from knowledge_sdk import LocalKnowledgeClient
 from knowledge_sdk.retrieval.adapters.openai_embedder import OpenAICompatibleEmbedder
-from knowledge_sdk.server.v2 import seed_nexpharma_spaces
 from knowledge_sdk.storage.migration_v6 import upgrade_v6
 from knowledge_sdk.storage.migration_v7 import schema_version, upgrade_v7
 from knowledge_sdk.storage.sqlite_store import SQLiteStore
@@ -35,6 +34,10 @@ HTTP = (
     importlib.util.find_spec('fastapi') is not None
     and importlib.util.find_spec('uvicorn') is not None
 )
+if HTTP:
+    from knowledge_sdk.server.v2 import seed_nexpharma_spaces
+else:  # pragma: no cover - stdlib-only core CI job
+    seed_nexpharma_spaces = None  # type: ignore[assignment]
 SECRET = 'NEXPHARMA-TEST-ONLY-HMAC-SECRET-32CHARS-PLUS'
 ISSUER = 'https://nexpharma.example.invalid'
 TENANT = 'pharma-demo-tenant'
