@@ -19,6 +19,8 @@ def build_parser():
     parser.add_argument('--pg-rls',action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument('--enable-v2',action='store_true',default=False,help='Opt in to official /v2 HTTP routes (default: off)')
     parser.add_argument('--v2-issuer',default=os.environ.get('KNOWLEDGE_V2_ISSUER'),help='Trusted v2 issuer required when --enable-v2 is set')
+    parser.add_argument('--nexpharma-seed',action='store_true',default=False,help='Upgrade SQLite to v7 and seed SPC-KRAS-G12D / SPC-TYK2-JH2 spaces for NexPharma Live integration')
+    parser.add_argument('--nexpharma-tenant',default=os.environ.get('KNOWLEDGE_SDK_TENANT_ID','pharma-demo-tenant'),help='Tenant ID used when --nexpharma-seed is enabled')
     parser.add_argument('--enable-mcp',action='store_true',default=False,help='Opt in to /v1/mcp (default: off)')
     parser.add_argument('--no-migrate',action='store_true',default=False,help='Do not auto-migrate when starting from --dsn (default: migrate)')
     parser.add_argument('--pgvector-dims',type=int)
@@ -56,7 +58,20 @@ def main():
     if args.demo_seed:
         from ..ui.demo import seed_demo
         seed_demo(client)
-    app=create_app(client,auth_secret=secrets.token_hex(32) if args.demo_seed else os.environ.get("KNOWLEDGE_AUTH_SECRET"),
+    if args.nexpharma_seed:
+        if args.dsn:
+            parser.error('--nexpharma-seed is supported for local SQLite sidecar only')
+        from ..storage.migration_v6 import schema_version,upgrade_v6
+        from ..storage.migration_v7 import upgrade_v7
+        from .v2 import seed_nexpharma_spaces
+        ver=schema_version(client.store)
+        if ver<6:
+            upgrade_v6(client.store,owned_nonproduction=True)
+        if schema_version(client.store)<7:
+            upgrade_v7(client.store,owned_nonproduction=True)
+        seed_nexpharma_spaces(client,tenant_id=args.nexpharma_tenant)
+    auth_secret=secrets.token_hex(32) if args.demo_seed else (os.environ.get("KNOWLEDGE_AUTH_SECRET") or os.environ.get("KNOWLEDGE_SDK_HMAC_SECRET"))
+    app=create_app(client,auth_secret=auth_secret,
                    dev_insecure=args.dev_insecure,enable_ui=not args.no_ui,enable_demo_switcher=args.demo_seed,
                    replay_store=SQLiteReplayStore(args.replay_db) if args.replay_db else None,
                    fallback_secrets=tuple(v.strip() for v in os.environ.get("KNOWLEDGE_AUTH_FALLBACK_SECRETS", "").split(",") if v.strip()),
