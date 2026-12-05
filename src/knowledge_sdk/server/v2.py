@@ -29,6 +29,7 @@ ROUTES=(('POST','/v2/spaces'),('GET','/v2/spaces'),('GET','/v2/spaces/{kb_id}'),
         ('GET','/v2/spaces/{space_id}/members'),('GET','/v2/spaces/{space_id}/kbs'),('POST','/v2/spaces/{space_id}/kbs:bind'),
         ('GET','/v2/assets'),('POST','/v2/assets'),('GET','/v2/assets/{doc_id}'),('POST','/v2/assets/{doc_id}:rollback'),
         ('POST','/v2/retrieval:search'),('POST','/v2/citations:verify'),
+        ('POST','/v2/learning:feedback'),('GET','/v2/learning:stats'),
         ('GET','/v2/audit/events'),
         ('PUT','/v2/favorites/{asset_id}'),('DELETE','/v2/favorites/{asset_id}'),('GET','/v2/favorites'))
 
@@ -402,7 +403,7 @@ _V21_LEAK_RE=__import__('re').compile(r'(?i)(password\s*=|passwd\s*=|postgres(?:
 
 def v21_trace_enabled(path):
     return (path.startswith('/v2/spaces') or path.startswith('/v2/favorites')
-            or path.startswith('/v2/assets') or path in ('/v2/retrieval:search','/v2/citations:verify'))
+            or path.startswith('/v2/assets') or path in ('/v2/retrieval:search','/v2/citations:verify','/v2/learning:feedback','/v2/learning:stats'))
 
 
 def redact_v21_trace_payload(payload):
@@ -1181,7 +1182,7 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                         return 'v6',check_space(space_id,manage=manage)
                     except NotFoundError:
                         raise PermissionDeniedError('PERMISSION_DENIED') from None
-                if request.url.query and request.scope['route'].path not in ('/v2/favorites','/v2/audit/events','/v2/assets'):raise ValidationError()
+                if request.url.query and request.scope['route'].path not in ('/v2/favorites','/v2/audit/events','/v2/assets','/v2/learning:stats'):raise ValidationError()
                 payload=loads(body) if body else None
                 path=request.scope['route'].path
                 method=request.method
@@ -1625,6 +1626,8 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                                     continue
                                 hits_out.append(dto)
                             hits_out=hits_out[:limit]
+                        from ..learning.feedback import apply_learning_calibration
+                        hits_out=apply_learning_calibration(client.store,actor.org_id,space_id,hits_out)[:limit]
                         pipeline_code=(space_id.replace('SPC-','PRJ-',1) if space_id.startswith('SPC-') else space_id) if space_id else ''
                         result=dict(space_id=space_id,pipeline_code=pipeline_code,total=len(hits_out),hits=hits_out)
                     else:
@@ -1826,6 +1829,85 @@ def mount_v2(app,client,secret,fallback_secrets,replay_store,issuer):
                     except SchemaV7Error as exc:
                         raise ValidationError(str(exc)) from exc
                     result=dict(items=items)
+                elif path=='/v2/learning:feedback' and method=='POST':
+                    if request.url.query:raise ValidationError()
+                    if payload is None or type(payload) is not dict:raise ValidationError()
+                    raw_space_id=str(payload.get('space_id') or payload.get('spaceId') or payload.get('kb_id') or '').strip()
+                    if not raw_space_id:raise ValidationError('space_id is required')
+                    kb_obj=resolve_nex_space(raw_space_id)
+                    if kb_obj is None:raise NotFoundError('SPACE_NOT_FOUND')
+                    space_id=kb_obj.kb_id
+                    if _is_space_compliance_frozen(client.store,actor.org_id,space_id):
+                        request.state.frozen_audit=('learning.feedback',space_id,'')
+                        raise WireError(409,'SPACE_COMPLIANCE_FROZEN')
+                    from ..learning.feedback import record_learning_feedback
+                    mols=payload.get('molecule_ids') if isinstance(payload.get('molecule_ids'),list) else payload.get('moleculeIds') if isinstance(payload.get('moleculeIds'),list) else []
+                    tags=payload.get('tags') if isinstance(payload.get('tags'),list) else []
+                    supersedes=payload.get('supersedes_doc_ids') if isinstance(payload.get('supersedes_doc_ids'),list) else payload.get('supersedesDocIds') if isinstance(payload.get('supersedesDocIds'),list) else []
+                    trace_id=str(payload.get('trace_id') or payload.get('traceId') or (nex_ctx['trace_id'] if nex_ctx else '') or request_id).strip()
+                    agent_id=str(payload.get('agent_id') or payload.get('agentId') or (nex_ctx['agent_id'] if nex_ctx else '') or 'nexpharma-workbench').strip()
+                    actor_name=str(payload.get('actor_name') or payload.get('actorName') or (nex_ctx['actor_name'] if nex_ctx else actor.user_id)).strip()
+                    role=str(payload.get('role') or (nex_ctx['role'] if nex_ctx else 'reviewer')).strip()
+                    result=record_learning_feedback(
+                        client,
+                        actor=actor,
+                        space_id=space_id,
+                        decision=str(payload.get('decision') or ''),
+                        title=str(payload.get('title') or ''),
+                        content=str(payload.get('content') or ''),
+                        proposal_id=str(payload.get('proposal_id') or payload.get('proposalId') or ''),
+                        agent_id=agent_id,
+                        actor_name=actor_name,
+                        role=role,
+                        review_note=str(payload.get('review_note') or payload.get('reviewNote') or ''),
+                        trace_id=trace_id,
+                        audit_event_id=str(payload.get('audit_event_id') or payload.get('auditEventId') or ''),
+                        molecule_ids=mols,
+                        tags=tags,
+                        supersedes_doc_ids=supersedes,
+                        ctx=ctx,
+                    )
+                    sync_v7_asset_for_doc(actor.org_id,result['capsule_doc_id'],space_id)
+                    if nex_ctx is not None:
+                        _append_nexpharma_audit(
+                            client.store,actor,
+                            action='learning.feedback',
+                            space_id=space_id,
+                            event_type='LEARNING_CAPSULE_RECORDED',
+                            http_status=201,
+                            target_id=result['proposal_id'] or result['capsule_doc_id'],
+                            summary=f"经验胶囊入库 [{result['decision']}]：{payload.get('title','')} (Δweight={result['weight_delta']:+.2f}, superseded={len(result['superseded_doc_ids'])})",
+                            snapshot_ref=f"{result['capsule_doc_id']} · v{result['capsule_version']}",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            actor_type='HUMAN_CONFIRMED_AGENT' if result['decision']=='approved' else 'HUMAN',
+                            agent_id=agent_id,
+                            signature_meaning=f"人类复核({result['decision']})触发知识库自学习闭环",
+                            role=role,
+                            purpose='knowledge_self_learning',
+                            policy_decision='ALLOW',
+                            doc_id=result['capsule_doc_id'],
+                        )
+                    response_status=201
+                elif path=='/v2/learning:stats' and method=='GET':
+                    from urllib.parse import parse_qs
+                    from ..learning.feedback import get_learning_stats
+                    if body:raise ValidationError()
+                    raw_query=request.url.query
+                    raw_space_id='';limit_val=20
+                    if raw_query:
+                        parsed=parse_qs(raw_query,keep_blank_values=True)
+                        raw_space_id=str((parsed.get('space_id') or parsed.get('spaceId') or [''])[0] or '').strip()
+                        raw_limit=str((parsed.get('limit') or ['20'])[0] or '20').strip()
+                        try:
+                            limit_val=max(1,min(100,int(raw_limit)))
+                        except ValueError as exc:
+                            raise ValidationError('invalid limit') from exc
+                    space_id=''
+                    if raw_space_id:
+                        kb_obj=resolve_nex_space(raw_space_id)
+                        space_id=kb_obj.kb_id if kb_obj is not None else raw_space_id
+                    result=get_learning_stats(client.store,actor.org_id,space_id=space_id,limit=limit_val)
                 else:raise WireError(404,'RESOURCE_NOT_FOUND')
                 if schema:validate(schema,result)
                 if v21_trace_enabled(path) and not replayed:
