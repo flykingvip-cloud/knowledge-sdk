@@ -220,18 +220,30 @@ def record_learning_feedback(
         }
     )
 
-    # L1: Persist immutable experience capsule into KnowledgeOS space
-    capsule_header = (
-        f"# 经验胶囊 [{norm_decision.upper()}] {title.strip()}\n\n"
-        f"- 决策结论：{norm_decision}\n"
-        f"- 复核人：{actor_name or actor.user_id} ({role or 'reviewer'})\n"
-        f"- 来源数字人：{agent_id or 'unknown'}\n"
-        f"- 关联提案：{proposal_id or 'N/A'}\n"
-        f"- 关联分子：{', '.join(clean_mols) if clean_mols else 'N/A'}\n"
-        f"- 追踪号 traceId：{trace_id or 'N/A'}\n"
-        f"- 审计事件 auditEventId：{audit_event_id or 'N/A'}\n"
-        f"- 人工复核批注：{review_note.strip() or '无'}\n\n"
-        f"## 经验正文\n{content.strip()}\n"
+    # L1: Persist immutable experience capsule into KnowledgeOS space.
+    # If the caller already supplies a structured Markdown business form (starting with "# "),
+    # preserve its structure directly instead of wrapping it with a duplicate header.
+    stripped_content = content.strip()
+    stripped_title = title.strip()
+    if stripped_content.startswith("# "):
+        capsule_body = stripped_content
+    else:
+        capsule_body = (
+            f"# 经验胶囊 [{norm_decision.upper()}] {stripped_title}\n\n"
+            f"- 决策结论：{norm_decision}\n"
+            f"- 复核人：{actor_name or actor.user_id} ({role or 'reviewer'})\n"
+            f"- 来源数字人：{agent_id or 'unknown'}\n"
+            f"- 关联提案：{proposal_id or 'N/A'}\n"
+            f"- 关联分子：{', '.join(clean_mols) if clean_mols else 'N/A'}\n"
+            f"- 追踪号 traceId：{trace_id or 'N/A'}\n"
+            f"- 审计事件 auditEventId：{audit_event_id or 'N/A'}\n"
+            f"- 人工复核批注：{review_note.strip() or '无'}\n\n"
+            f"## 经验正文\n{stripped_content}\n"
+        )
+    final_title = (
+        stripped_title
+        if stripped_title.startswith("[")
+        else f"[{norm_decision.upper()}] {stripped_title}"
     )
     capsule_meta = {
         "asset_type": "experience_capsule",
@@ -250,9 +262,9 @@ def record_learning_feedback(
     version_obj = client.ingest(
         actor,
         space_id,
-        capsule_header,
+        capsule_body,
         filename=f"capsule-{proposal_id or uuid.uuid4().hex[:8]}.md",
-        title=f"[{norm_decision.upper()}] {title.strip()}",
+        title=final_title,
         metadata=capsule_meta,
         **(ctx or {}),
     )
